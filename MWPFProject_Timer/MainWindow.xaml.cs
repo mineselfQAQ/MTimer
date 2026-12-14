@@ -10,6 +10,7 @@ using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -19,6 +20,23 @@ using MTimer.Sync.Contracts;
 using MWPFProject_Timer.Sync;
 
 namespace MWPFProject_Timer;
+
+public sealed class TaskOrderArrowVisibilityConverter : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (values[0] is not int index || values[1] is not int count || index < 0 || index >= count)
+        {
+            return Visibility.Collapsed;
+        }
+
+        bool canMove = Equals(parameter, "Up") ? index > 0 : index < count - 1;
+        return canMove ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
+}
 
 /// <summary>
 /// Interaction logic for MainWindow.xaml
@@ -1509,6 +1527,11 @@ public partial class MainWindow : Window
             VerifyHistoricalProblemNumberEditing();
             RootBorder.UpdateLayout();
         }
+        else if (scenario == UiVerificationScenario.TaskReorder)
+        {
+            VerifyTaskReorder();
+            RootBorder.UpdateLayout();
+        }
         else if (scenario == UiVerificationScenario.SyncFailure)
         {
             VerifySyncFailureStatus();
@@ -1539,6 +1562,130 @@ public partial class MainWindow : Window
 
         using FileStream stream = File.Create(outputPath);
         encoder.Save(stream);
+    }
+
+    private void VerifyTaskReorder()
+    {
+        PlanTask first = new() { Name = "复习笔记", TimerMode = "CountUp", ActualMinutes = 12 };
+        PlanTask second = new() { Name = "整理今日计划", TimerMode = "CountUp" };
+        GetEntry(_currentBusinessDate, create: true)!.Tasks.InsertRange(0, [first, second]);
+        LoadSelectedEntry();
+        _currentTaskIndex = 0;
+        VerifyTaskArrows(PlanTaskItems, 0, up: false, down: true);
+        VerifyTaskArrows(PlanTaskItems, 1, up: true, down: false);
+        ClickTaskArrow(PlanTaskItems, 0, "TaskOrderDown");
+        RequireUiVerification(
+            _selectedTasks.SequenceEqual([second, first]) && ReferenceEquals(GetCurrentTask(), first),
+            "调换今日任务后应保留当前计时项。");
+
+        LongTermTask reading = _longTermTasks.Single();
+        LongTermTask algorithms = LongTermTask.CreateLongTermTask();
+        algorithms.Name = "算法题与数据结构复习计划";
+        algorithms.TaskType = "Recurring";
+        algorithms.ProgressMode = "Count";
+        algorithms.ProgressUnit = "题";
+        algorithms.CurrentValue = 32;
+        algorithms.WeekdayMask = 59; // 五个周期日避开夹具选中的周三。
+        VerifyTaskArrows(LongTaskItems, 0, up: false, down: false);
+        _longTermTasks.Add(algorithms);
+        LongTermTask framework = LongTermTask.CreateLongTermTask();
+        framework.Name = "MFramework搭建";
+        framework.CurrentValue = 20;
+        _longTermTasks.Add(framework);
+        SetLeftPaneMode(LeftPaneMode.LongTermTasks);
+        VerifyTaskArrows(LongTaskFocusItems, 0, up: false, down: true);
+        VerifyTaskArrows(LongTaskFocusItems, 1, up: true, down: true);
+        VerifyTaskArrows(LongTaskFocusItems, 2, up: true, down: false);
+        ClickTaskArrow(LongTaskFocusItems, 1, "TaskOrderUp");
+        RequireUiVerification(_longTermTasks.SequenceEqual([algorithms, reading, framework]), "详情卡应能调整顺序。");
+        ClickTaskArrow(LongTaskItems, 1, "TaskOrderDown");
+        RequireUiVerification(
+            _longTermTasks.Select(task => task.Id).SequenceEqual([algorithms.Id, framework.Id, reading.Id]),
+            "快速卡应能调整顺序。");
+        SetLeftPaneMode(LeftPaneMode.Calendar);
+
+        _dailyEntries.Clear();
+        LoadDailyEntries();
+        LoadSelectedEntry();
+        LoadLongTermTasks();
+        RefreshCurrentTaskDisplay();
+        RequireUiVerification(
+            _selectedTasks.Select(task => task.Name).SequenceEqual([second.Name, first.Name]) &&
+            GetCurrentTask() is { Name: "复习笔记", ActualMinutes: 12 } &&
+            _longTermTasks.Select(task => task.Name).SequenceEqual([algorithms.Name, framework.Name, reading.Name]),
+            "重载已保存文件后应保留两类任务的新顺序和已有计时。");
+        VerifyTaskArrows(LongTaskItems, 0, up: false, down: true);
+        VerifyTaskArrows(LongTaskItems, 1, up: true, down: true);
+        VerifyTaskArrows(LongTaskItems, 2, up: true, down: false);
+        VerifyLongTaskQuickLayout(0, titleLines: 2, summaryLines: 2);
+        VerifyLongTaskQuickLayout(2, titleLines: 1, summaryLines: 1);
+        RequireUiVerification(SyncStatusTextBlock.Visibility == Visibility.Collapsed, "正常状态应隐藏同步提示。");
+    }
+
+    private void VerifyLongTaskQuickLayout(int index, int titleLines, int summaryLines)
+    {
+        TextBlock title = FindTaskVisual<TextBlock>(LongTaskItems, index, "LongTaskQuickTitle");
+        TextBlock summary = FindTaskVisual<TextBlock>(LongTaskItems, index, "LongTaskQuickSummary");
+        RequireUiVerification(
+            Math.Abs(title.ActualWidth - summary.ActualWidth) <= 1 &&
+            Math.Abs(title.ActualHeight - title.LineHeight * titleLines) <= 1 &&
+            Math.Abs(summary.ActualHeight - summary.LineHeight * summaryLines) <= 1 &&
+            Equals(title.ToolTip, title.Text) && Equals(summary.ToolTip, summary.Text),
+            $"长期任务第 {index + 1} 项的文字列宽或换行不正确（标题 {title.ActualWidth:F1}×{title.ActualHeight:F1}，进度 {summary.ActualWidth:F1}×{summary.ActualHeight:F1}）。");
+    }
+
+    private void VerifyTaskArrows(ItemsControl list, int index, bool up, bool down)
+    {
+        Button upButton = FindTaskVisual<Button>(list, index, "TaskOrderUp");
+        Button downButton = FindTaskVisual<Button>(list, index, "TaskOrderDown");
+        RequireUiVerification(
+            (upButton.Visibility == Visibility.Visible) == up &&
+            (downButton.Visibility == Visibility.Visible) == down,
+            $"排序箭头可见性不正确（{list.Name} 第 {index + 1} 项）。");
+        if (up && down)
+        {
+            Point upPosition = upButton.TranslatePoint(new Point(), RootBorder);
+            Point downPosition = downButton.TranslatePoint(new Point(), RootBorder);
+            RequireUiVerification(
+                Math.Abs(upPosition.X - downPosition.X) <= 1 &&
+                downPosition.Y >= upPosition.Y + upButton.ActualHeight,
+                $"排序箭头应上下对齐（{list.Name} 第 {index + 1} 项）。");
+        }
+    }
+
+    private void ClickTaskArrow(ItemsControl list, int index, string name)
+    {
+        Button button = FindTaskVisual<Button>(list, index, name);
+        RequireUiVerification(button.Visibility == Visibility.Visible && button.IsEnabled, "目标排序箭头应可点击。");
+        button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, button));
+    }
+
+    private T FindTaskVisual<T>(ItemsControl list, int index, string name) where T : FrameworkElement
+    {
+        RootBorder.UpdateLayout();
+        DependencyObject card = list.ItemContainerGenerator.ContainerFromIndex(index) ??
+            throw new InvalidDataException($"任务卡未生成（{list.Name} 第 {index + 1} 项）。");
+        return FindNamedVisual<T>(card, name) ??
+            throw new InvalidDataException($"任务卡控件未生成（{list.Name} 第 {index + 1} 项，{name}）。");
+    }
+
+    private static T? FindNamedVisual<T>(DependencyObject parent, string name) where T : FrameworkElement
+    {
+        if (parent is T element && element.Name == name)
+        {
+            return element;
+        }
+
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            T? child = FindNamedVisual<T>(VisualTreeHelper.GetChild(parent, i), name);
+            if (child is not null)
+            {
+                return child;
+            }
+        }
+
+        return null;
     }
 
     private void VerifyStartupPlacement()
@@ -2113,6 +2260,9 @@ public partial class MainWindow : Window
 
         _selectedTasks.Clear();
         bool planEditable = IsPlanEditable(_selectedDate);
+        PlanTaskItems.Tag = _selectedDate.Date == _currentBusinessDate.Date
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         foreach (PlanTask task in entry.Tasks.Where(task => !task.IsHidden && !task.IsSkipped && !task.IsEmpty))
         {
             task.IsReadOnly = !planEditable;
@@ -2475,6 +2625,91 @@ public partial class MainWindow : Window
 
         _currentTaskIndex = (_currentTaskIndex + delta + tasks.Count) % tasks.Count;
         RefreshCurrentTaskDisplay();
+    }
+
+    private void TaskOrderArrow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: PlanTask or LongTermTask } button ||
+            FindVisualAncestor<ItemsControl>(button) is not ItemsControl list)
+        {
+            return;
+        }
+
+        bool moveUp = Equals(button.Tag, "-1");
+        int from = list.Items.IndexOf(button.DataContext);
+        int to = from + (moveUp ? -1 : 1);
+        if (from >= 0 && to >= 0 && to < list.Items.Count)
+        {
+            ApplyTaskOrder(list, button.DataContext, list.Items[to], after: !moveUp);
+        }
+    }
+
+    private static T? FindVisualAncestor<T>(DependencyObject element) where T : DependencyObject
+    {
+        for (DependencyObject? parent = VisualTreeHelper.GetParent(element);
+             parent is not null;
+             parent = VisualTreeHelper.GetParent(parent))
+        {
+            if (parent is T ancestor)
+            {
+                return ancestor;
+            }
+        }
+
+        return null;
+    }
+
+    private void ApplyTaskOrder(ItemsControl list, object source, object target, bool after)
+    {
+        if ((list == LongTaskItems || list == LongTaskFocusItems) &&
+            source is LongTermTask longTask && target is LongTermTask longTarget)
+        {
+            if (MoveTask(_longTermTasks, longTask, longTarget, after))
+            {
+                SaveLongTermTasks();
+            }
+
+            return;
+        }
+
+        if (list != PlanTaskItems || _selectedDate.Date != _currentBusinessDate.Date ||
+            source is not PlanTask planTask || target is not PlanTask planTarget)
+        {
+            return;
+        }
+
+        PlanTask? activeTask = GetCurrentTask();
+        if (!MoveTask(_selectedTasks, planTask, planTarget, after))
+        {
+            return;
+        }
+
+        SaveSelectedEntry();
+        int activeIndex = GetCurrentBusinessTasks().FindIndex(task =>
+            ReferenceEquals(task, activeTask) ||
+            (task.IsFreeTask && activeTask?.IsFreeTask == true));
+        _currentTaskIndex = Math.Max(0, activeIndex);
+        RefreshCurrentTaskDisplay();
+    }
+
+    private static bool MoveTask<T>(ObservableCollection<T> tasks, T source, T target, bool after)
+        where T : class
+    {
+        int from = tasks.IndexOf(source);
+        int targetIndex = tasks.IndexOf(target);
+        if (from < 0 || targetIndex < 0 || from == targetIndex)
+        {
+            return false;
+        }
+
+        int to = targetIndex + (after ? 1 : 0) - (from < targetIndex ? 1 : 0);
+        if (from == to)
+        {
+            return false;
+        }
+
+        tasks.Move(from, to);
+        return true;
     }
 
     private void PlanTaskCard_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
