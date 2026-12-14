@@ -55,6 +55,7 @@ internal sealed class TimerSyncHttpClient
     internal static async Task<Uri?> ResolveHealthyEndpointAsync(
         IEnumerable<string?> candidates,
         TimeSpan timeout,
+        List<TimerSyncFailure> failures,
         CancellationToken cancellationToken)
     {
         var checkedEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -67,7 +68,7 @@ internal sealed class TimerSyncHttpClient
                 continue;
             }
 
-            var normalized = new Uri(endpoint.GetLeftPart(UriPartial.Authority));
+            var normalized = new Uri(endpoint.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped));
             if (!checkedEndpoints.Add(normalized.AbsoluteUri))
             {
                 continue;
@@ -81,12 +82,16 @@ internal sealed class TimerSyncHttpClient
                 {
                     return normalized;
                 }
+
+                failures.Add(new TimerSyncFailure("health", normalized, $"HTTP {(int)response.StatusCode}"));
             }
-            catch (HttpRequestException)
+            catch (HttpRequestException exception)
             {
+                failures.Add(TimerSyncFailure.FromException("health", normalized, exception));
             }
-            catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
             {
+                failures.Add(TimerSyncFailure.FromException("health", normalized, exception));
             }
         }
 

@@ -485,9 +485,9 @@
 
                         <TextBlock Grid.Column="1"
                                    x:Name="SyncStatusTextBlock"
-                                   Text="同步：等待"
+                                   Visibility="Collapsed"
                                    FontSize="11"
-                                   Foreground="#8FA0AF"
+                                   Foreground="#FF8A80"
                                    VerticalAlignment="Center"
                                    HorizontalAlignment="Right"
                                    Margin="0,0,10,0"

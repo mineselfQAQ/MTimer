@@ -83,6 +83,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<ProblemRecordStatistic> _problemRecordStatistics = new();
     private readonly TimerDataPaths _dataPaths;
     private readonly TimerSyncConfigurationStore _syncConfigurationStore;
+    private readonly TimerSyncFailureLog _syncFailureLog;
     private readonly CancellationTokenSource _syncCancellation = new();
     private readonly TimerSyncCoordinator? _syncCoordinator;
     private readonly DispatcherTimer? _syncTimer;
@@ -129,6 +130,7 @@ public partial class MainWindow : Window
     {
         _dataPaths = dataPaths;
         _syncConfigurationStore = new TimerSyncConfigurationStore(_dataPaths.SyncConfigFilePath);
+        _syncFailureLog = new TimerSyncFailureLog(_dataPaths.SyncFailureLogPath);
         _syncOptions = TimerSyncOptions.CreateForVerification("PC");
         _currentBusinessDate = GetBusinessDate(businessDate);
         _displayMonth = new DateTime(_currentBusinessDate.Year, _currentBusinessDate.Month, 1);
@@ -156,23 +158,18 @@ public partial class MainWindow : Window
                 Closed += MainWindow_OnClosed;
                 if (_syncConfigurationError is not null)
                 {
-                    SetSyncStatus($"同步：配置有误 · {_deviceIdentity.DeviceName}", isError: true);
-                    SyncStatusTextBlock.ToolTip = _syncConfigurationError;
-                }
-                else
-                {
-                    SetSyncStatus($"同步：等待 · {_deviceIdentity.DeviceName}");
+                    SetSyncStatus($"同步：配置有误 · {_deviceIdentity.DeviceName}", _syncConfigurationError);
+                    _syncFailureLog.Append([new TimerSyncFailure("load-config", null, "同步配置无效")]);
                 }
             }
-            catch
+            catch (Exception exception)
             {
-                SetSyncStatus("同步：状态不可用", isError: true);
+                ShowAndLogSyncError("同步：状态不可用", "initialize", null, exception);
             }
         }
         else
         {
             ManualSyncBtn.IsEnabled = false;
-            SetSyncStatus("同步：验证模式");
         }
 
         LoadDailyEntries();
@@ -263,8 +260,6 @@ public partial class MainWindow : Window
                 _syncTimer?.Start();
             }
 
-            SetSyncStatus($"同步：等待 · {_deviceIdentity?.DeviceName ?? _syncOptions.DeviceName}");
-            SyncStatusTextBlock.ToolTip = string.Join(Environment.NewLine, _syncOptions.Endpoints);
             RenderCalendar();
 
             if (_syncCoordinator is not null)
@@ -274,8 +269,7 @@ public partial class MainWindow : Window
         }
         catch (Exception exception)
         {
-            SetSyncStatus("同步：配置保存失败", isError: true);
-            SyncStatusTextBlock.ToolTip = exception.Message;
+            ShowAndLogSyncError("同步：配置保存失败", "save-config", null, exception);
         }
         finally
         {
@@ -301,49 +295,44 @@ public partial class MainWindow : Window
         }
 
         IReadOnlyList<TimerSyncSnapshot> snapshots = CaptureSyncSnapshots();
-        if (_syncConfigurationError is null)
+        CancellationToken cancellationToken = _syncCancellation.Token;
+        TimerSynchronizationResult result;
+        try
         {
-            SetSyncStatus($"同步：检查中 · {_deviceIdentity?.DeviceName}");
+            result = await _syncCoordinator.SynchronizeAsync(
+                snapshots,
+                _canInferDailyEntryDeletions
+                    ? DailyEntryDeletionAuthoritativeEntityTypes
+                    : NoDeletionAuthoritativeEntityTypes,
+                waitForActiveSync,
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return false;
         }
 
-        TimerSynchronizationResult result = await _syncCoordinator.SynchronizeAsync(
-            snapshots,
-            _canInferDailyEntryDeletions
-                ? DailyEntryDeletionAuthoritativeEntityTypes
-                : NoDeletionAuthoritativeEntityTypes,
-            waitForActiveSync,
-            _syncCancellation.Token);
-        if (result.WasBusy)
+        if (result.WasBusy || cancellationToken.IsCancellationRequested)
         {
             return false;
         }
 
         if (!result.Succeeded)
         {
-            RecordSyncAttempt(succeeded: false);
-            SyncStatusTextBlock.ToolTip = result.Message;
+            ReportSyncFailure(result);
             return false;
         }
 
+        IReadOnlyList<ServerSyncEntity> changes = result.PullResponse?.Changes ?? [];
+        string stage = "apply-remote";
         try
         {
-            bool dataChanged = ApplyRemoteSyncChanges(result.PullResponse?.Changes ?? []);
+            bool dataChanged = ApplyRemoteSyncChanges(changes);
+            stage = "save-pull-state";
             _syncCoordinator.CompletePull(result);
+            stage = "refresh-local";
             RecordSyncAttempt(succeeded: true);
-            if (_syncConfigurationError is not null)
-            {
-                SetSyncStatus(
-                    $"同步：配置有误 · {_deviceIdentity?.DeviceName}",
-                    isError: true);
-                SyncStatusTextBlock.ToolTip = _syncConfigurationError;
-            }
-            else
-            {
-                SetSyncStatus($"同步：{DateTime.Now:HH:mm:ss} · {_deviceIdentity?.DeviceName}");
-                SyncStatusTextBlock.ToolTip = result.ConflictCount > 0
-                    ? $"上传 {result.UploadedCount} 项；服务器版本优先 {result.ConflictCount} 项"
-                    : $"上传 {result.UploadedCount} 项；拉取 {result.PullResponse?.Changes.Count ?? 0} 项";
-            }
+            ShowSyncConfigurationError();
 
             if (dataChanged)
             {
@@ -360,8 +349,8 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             RecordSyncAttempt(succeeded: false);
-            SetSyncStatus("同步：应用失败", isError: true);
-            SyncStatusTextBlock.ToolTip = exception.Message;
+            Uri.TryCreate(result.Endpoint, UriKind.Absolute, out Uri? endpoint);
+            ShowAndLogSyncError("同步：应用失败", stage, endpoint, exception);
             return false;
         }
     }
@@ -467,7 +456,19 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RecordSyncAttempt(bool succeeded)
+    private void ReportSyncFailure(TimerSynchronizationResult result)
+    {
+        RecordSyncAttempt(succeeded: false, details: result.Message);
+        _syncFailureLog.Append(result.Failures);
+    }
+
+    private void ShowAndLogSyncError(string message, string stage, Uri? endpoint, Exception exception)
+    {
+        SetSyncStatus(message, exception.Message);
+        _syncFailureLog.Append([TimerSyncFailure.FromException(stage, endpoint, exception)]);
+    }
+
+    private void RecordSyncAttempt(bool succeeded, string? details = null)
     {
         if (succeeded)
         {
@@ -492,21 +493,27 @@ public partial class MainWindow : Window
                 _syncTimer.Interval = SyncRetryCooldown;
             }
 
-            SetSyncStatus("同步：暂停 5 分钟", isError: true);
+            SetSyncStatus("同步：暂停 5 分钟", details);
             return;
         }
 
         SetSyncStatus(
             $"同步：失败 {_consecutiveSyncFailures}/{MAX_CONSECUTIVE_SYNC_FAILURES}",
-            isError: true);
+            details);
     }
 
-    private void SetSyncStatus(string message, bool isError = false)
+    private void ShowSyncConfigurationError()
     {
-        SyncStatusTextBlock.Text = message;
-        SyncStatusTextBlock.Foreground = isError
-            ? CreateBrush("#FF8A80")
-            : CreateBrush("#8FA0AF");
+        SetSyncStatus(
+            _syncConfigurationError is null ? null : $"同步：配置有误 · {_deviceIdentity?.DeviceName}",
+            _syncConfigurationError);
+    }
+
+    private void SetSyncStatus(string? error, string? details = null)
+    {
+        SyncStatusTextBlock.Text = error ?? string.Empty;
+        SyncStatusTextBlock.ToolTip = details;
+        SyncStatusTextBlock.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void MinuteTimer_Tick(object? sender, EventArgs e)
@@ -1498,6 +1505,11 @@ public partial class MainWindow : Window
             VerifyHistoricalProblemNumberEditing();
             RootBorder.UpdateLayout();
         }
+        else if (scenario == UiVerificationScenario.SyncFailure)
+        {
+            VerifySyncFailureStatus();
+            RootBorder.UpdateLayout();
+        }
 
         RenderTargetBitmap bitmap = new(
             (int)EXPANDED_WIDTH,
@@ -1521,23 +1533,65 @@ public partial class MainWindow : Window
         encoder.Save(stream);
     }
 
-    private void VerifyInitialLongTermTaskSync()
+    private void VerifySyncFailureStatus()
     {
-        void Require(bool condition, string message)
+        RequireUiVerification(SyncStatusTextBlock.Visibility == Visibility.Collapsed, "首次检查前应隐藏同步提示。");
+        TimerSynchronizationResult failure = new()
         {
-            if (!condition)
-            {
-                throw new InvalidDataException(message);
-            }
+            Message = "验证场景中的连接失败",
+            Failures = [new TimerSyncFailure("health", new Uri("http://local-test:5124/private"), "HTTP 503")]
+        };
+        for (int i = 0; i < MAX_CONSECUTIVE_SYNC_FAILURES; i++)
+        {
+            ReportSyncFailure(failure);
         }
 
+        RequireUiVerification(_isSyncCooldown && SyncStatusTextBlock.Text == "同步：暂停 5 分钟",
+            "连续同步失败时应显示暂停提示。");
+        RecordSyncAttempt(succeeded: true);
+        ShowSyncConfigurationError();
+        RequireUiVerification(
+            !_isSyncCooldown && SyncStatusTextBlock.Visibility == Visibility.Collapsed &&
+            SyncStatusTextBlock.ToolTip is null,
+            "同步恢复成功后应清除失败提示。");
+        string logPath = _dataPaths.SyncFailureLogPath;
+        string[] entries = File.ReadAllLines(logPath, Encoding.UTF8);
+        RequireUiVerification(entries.Length == MAX_CONSECUTIVE_SYNC_FAILURES, "每次同步失败都应落盘。");
+        using JsonDocument entry = JsonDocument.Parse(entries[0]);
+        RequireUiVerification(
+            entry.RootElement.GetProperty("timestamp").TryGetDateTimeOffset(out _) &&
+            entry.RootElement.GetProperty("stage").GetString() == "health" &&
+            entry.RootElement.GetProperty("endpoint").GetString() == "http://local-test:5124" &&
+            entry.RootElement.GetProperty("reason").GetString() == "HTTP 503",
+            "失败日志应包含时间、阶段、服务地址和失败原因。");
+        File.AppendAllText(logPath, new string(' ', 256 * 1024), Encoding.UTF8);
+        ReportSyncFailure(failure);
+        RequireUiVerification(
+            File.Exists(Path.ChangeExtension(logPath, ".previous.log")) &&
+            File.ReadAllLines(logPath, Encoding.UTF8).Length == 1,
+            "日志达到上限时应轮转并保留最新失败。");
+        RequireUiVerification(
+            SyncStatusTextBlock.Visibility == Visibility.Visible && SyncStatusTextBlock.Text == "同步：失败 1/5",
+            "同步失败时应显示失败提示。");
+    }
+
+    private static void RequireUiVerification(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new InvalidDataException(message);
+        }
+    }
+
+    private void VerifyInitialLongTermTaskSync()
+    {
         TimerSyncSnapshot? LongTaskSnapshot() => CaptureSyncSnapshots()
             .SingleOrDefault(snapshot => snapshot.EntityType == "long-term-tasks");
 
-        Require(!File.Exists(_dataPaths.LongTaskFilePath) && LongTaskSnapshot() is null,
+        RequireUiVerification(!File.Exists(_dataPaths.LongTaskFilePath) && LongTaskSnapshot() is null,
             "新电脑缺少长期任务文件时不得生成空列表上传。");
         SaveLongTermTasks();
-        Require(!File.Exists(_dataPaths.LongTaskFilePath) && LongTaskSnapshot() is null,
+        RequireUiVerification(!File.Exists(_dataPaths.LongTaskFilePath) && LongTaskSnapshot() is null,
             "未初始化的空列表不得被自动保存为主动清空。");
 
         string payload = JsonSerializer.Serialize(
@@ -1557,28 +1611,28 @@ public partial class MainWindow : Window
         ];
         ApplyRemoteSyncChanges(remoteChanges);
         LoadLongTermTasks();
-        Require(LongTaskSnapshot()?.PayloadJson == payload &&
+        RequireUiVerification(LongTaskSnapshot()?.PayloadJson == payload &&
                 _longTermTasks.Single().SubTasks.Select(task => task.ProgressPercent).SequenceEqual([35, 70]),
             "首次接收后重新加载应保留任务及子项目进度。");
 
         RemoveLongTaskBtn_Click(new Button { Tag = _longTermTasks.Single() }, new RoutedEventArgs());
-        Require(File.Exists(_dataPaths.LongTaskFilePath) &&
+        RequireUiVerification(File.Exists(_dataPaths.LongTaskFilePath) &&
                 File.ReadAllText(_dataPaths.LongTaskFilePath, Encoding.UTF8) == "[]",
             "主动删除最后一项必须持久化有效空列表。");
         LoadLongTermTasks();
-        Require(LongTaskSnapshot()?.PayloadJson == "[]",
+        RequireUiVerification(LongTaskSnapshot()?.PayloadJson == "[]",
             "重新加载后必须保留主动清空的同步语义。");
         SaveLongTermTasks();
-        Require(File.ReadAllText($"{_dataPaths.LongTaskFilePath}.bak", Encoding.UTF8) == payload,
+        RequireUiVerification(File.ReadAllText($"{_dataPaths.LongTaskFilePath}.bak", Encoding.UTF8) == payload,
             "清空应保留原任务备份，重复保存不得覆盖备份。");
 
         foreach (string damagedJson in new[] { "{broken", "null", "[null]" })
         {
             File.WriteAllText(_dataPaths.LongTaskFilePath, damagedJson, Encoding.UTF8);
             LoadLongTermTasks();
-            Require(LongTaskSnapshot() is null, "读取失败不得生成清空操作。");
+            RequireUiVerification(LongTaskSnapshot() is null, "读取失败不得生成清空操作。");
             ApplyRemoteSyncChanges(remoteChanges);
-            Require(File.ReadAllText($"{_dataPaths.LongTaskFilePath}.bak", Encoding.UTF8) == damagedJson,
+            RequireUiVerification(File.ReadAllText($"{_dataPaths.LongTaskFilePath}.bak", Encoding.UTF8) == damagedJson,
                 "同步恢复前必须保留损坏的原文件。");
         }
 
@@ -1595,13 +1649,13 @@ public partial class MainWindow : Window
                 failed = true;
             }
 
-            Require(failed && LongTaskSnapshot() is null,
+            RequireUiVerification(failed && LongTaskSnapshot() is null,
                 "远端任务保存失败必须向同步调用方报告，禁止提交游标或上传未落盘任务。");
         }
 
         ApplyRemoteSyncChanges(remoteChanges);
         LoadLongTermTasks();
-        Require(LongTaskSnapshot()?.PayloadJson == payload &&
+        RequireUiVerification(LongTaskSnapshot()?.PayloadJson == payload &&
                 !File.Exists(_dataPaths.SyncStateFilePath) &&
                 !Directory.EnumerateFiles(_dataPaths.RootDirectory, "long_tasks.json.*.tmp").Any(),
             "恢复重试必须成功，且隔离验证不得创建同步状态或遗留临时文件。");
@@ -2232,8 +2286,7 @@ public partial class MainWindow : Window
                 throw;
             }
 
-            SetSyncStatus("同步：长期任务保存失败", isError: true);
-            SyncStatusTextBlock.ToolTip = exception.Message;
+            ShowAndLogSyncError("同步：长期任务保存失败", "save-long-tasks", null, exception);
         }
         finally
         {

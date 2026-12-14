@@ -23,6 +23,8 @@ internal sealed class TimerSynchronizationResult
 
     internal string? Endpoint { get; init; }
 
+    internal IReadOnlyList<TimerSyncFailure> Failures { get; init; } = [];
+
     internal int UploadedCount { get; init; }
 
     internal int ConflictCount { get; init; }
@@ -108,24 +110,40 @@ internal sealed class TimerSyncCoordinator
             return new TimerSynchronizationResult { WasBusy = true, Message = "已有同步正在运行" };
         }
 
+        Uri? endpoint = null;
+        string stage = "capture-local";
+        var healthFailures = new List<TimerSyncFailure>();
         try
         {
             CaptureLocalChanges(snapshots, deletionAuthoritativeEntityTypes);
-            Uri? endpoint = await TimerSyncHttpClient.ResolveHealthyEndpointAsync(
+            stage = "health";
+            endpoint = await TimerSyncHttpClient.ResolveHealthyEndpointAsync(
                 BuildEndpointCandidates(),
                 HealthTimeout,
+                healthFailures,
                 cancellationToken);
             if (endpoint is null)
             {
-                return new TimerSynchronizationResult { Message = "没有可用同步端点" };
+                if (healthFailures.Count == 0)
+                {
+                    healthFailures.Add(new TimerSyncFailure("health", null, "没有有效的同步地址"));
+                }
+
+                return new TimerSynchronizationResult
+                {
+                    Message = "没有可用同步端点",
+                    Failures = healthFailures
+                };
             }
 
+            stage = "connect";
             using HttpClient httpClient = TimerSyncHttpClient.CreateClient(endpoint, RequestTimeout);
             var client = new TimerSyncHttpClient(httpClient);
             int uploadCount = _state.PendingChanges.Count;
             int conflictCount = 0;
             if (uploadCount > 0)
             {
+                stage = "push";
                 var pushRequest = new SyncPushRequest
                 {
                     DeviceId = _state.DeviceId,
@@ -144,16 +162,19 @@ internal sealed class TimerSyncCoordinator
                     .ToHashSet();
                 _state.PendingChanges.RemoveAll(change => completedIds.Contains(change.OperationId));
                 conflictCount = pushResponse.RejectedStaleOperationIds.Count;
+                stage = "save-upload-state";
                 _stateStore.Save(_state);
             }
             else
             {
+                stage = "register-device";
                 await RegisterDeviceAsync(client, cancellationToken);
             }
 
             long pullAfter = conflictCount > 0 || !_hasCompletedPull
                 ? 0
                 : _state.LastServerCursor;
+            stage = "pull";
             SyncPullResponse pullResponse = await client.PullAsync(pullAfter, cancellationToken);
             if (pullResponse.ProtocolVersion != SyncProtocol.CurrentVersion)
             {
@@ -176,7 +197,11 @@ internal sealed class TimerSyncCoordinator
         }
         catch (Exception exception)
         {
-            return new TimerSynchronizationResult { Message = exception.Message };
+            return new TimerSynchronizationResult
+            {
+                Message = exception.Message,
+                Failures = [.. healthFailures, TimerSyncFailure.FromException(stage, endpoint, exception)]
+            };
         }
         finally
         {
