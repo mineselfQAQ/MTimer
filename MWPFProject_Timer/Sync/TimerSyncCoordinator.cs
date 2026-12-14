@@ -1,6 +1,7 @@
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Net.Http;
 using MTimer.Sync.Contracts;
 
@@ -38,6 +39,7 @@ internal sealed class TimerSyncCoordinator
     private readonly TimerSyncStateStore _stateStore;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly TimerSyncState _state;
+    private bool _hasCompletedPull;
 
     internal TimerSyncCoordinator(string statePath, TimerSyncOptions options)
     {
@@ -149,7 +151,9 @@ internal sealed class TimerSyncCoordinator
                 await RegisterDeviceAsync(client, cancellationToken);
             }
 
-            long pullAfter = conflictCount > 0 ? 0 : _state.LastServerCursor;
+            long pullAfter = conflictCount > 0 || !_hasCompletedPull
+                ? 0
+                : _state.LastServerCursor;
             SyncPullResponse pullResponse = await client.PullAsync(pullAfter, cancellationToken);
             if (pullResponse.ProtocolVersion != SyncProtocol.CurrentVersion)
             {
@@ -215,6 +219,7 @@ internal sealed class TimerSyncCoordinator
         _state.LastSuccessfulEndpoint = result.Endpoint;
         _state.KnownDevices[_state.DeviceId] = _state.DeviceName;
         _stateStore.Save(_state);
+        _hasCompletedPull = true;
     }
 
     private async Task RegisterDeviceAsync(
@@ -264,6 +269,11 @@ internal sealed class TimerSyncCoordinator
             currentKeys.Add(key);
             string hash = ComputeHash(snapshot.PayloadJson);
             _state.KnownEntities.TryGetValue(key, out TimerKnownEntityState? known);
+            if (known is null && IsEmptyLongTermTaskSnapshot(snapshot))
+            {
+                continue;
+            }
+
             if (known is { IsDeleted: false } && known.PayloadHash == hash)
             {
                 continue;
@@ -330,6 +340,18 @@ internal sealed class TimerSyncCoordinator
         {
             _stateStore.Save(_state);
         }
+    }
+
+    private static bool IsEmptyLongTermTaskSnapshot(TimerSyncSnapshot snapshot)
+    {
+        if (snapshot.EntityType != "long-term-tasks" || snapshot.EntityId != "default")
+        {
+            return false;
+        }
+
+        using JsonDocument document = JsonDocument.Parse(snapshot.PayloadJson);
+        return document.RootElement.ValueKind == JsonValueKind.Array &&
+               document.RootElement.GetArrayLength() == 0;
     }
 
     private void ReplacePendingChange(SyncEntityChange replacement)

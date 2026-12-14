@@ -10,6 +10,7 @@ internal enum UiVerificationScenario
 {
     Calendar,
     LongTermTasks,
+    InitialSync,
     Statistics,
     SyncSettings
 }
@@ -31,7 +32,7 @@ internal sealed record UiVerificationRequest(
             !Enum.TryParse(args[1], ignoreCase: true, out UiVerificationScenario scenario))
         {
             throw new ArgumentException(
-                "验证参数必须为 --verify-ui <Calendar|LongTermTasks|Statistics|SyncSettings> --data-root <目录> --output <PNG路径>。");
+                "验证参数必须为 --verify-ui <Calendar|LongTermTasks|InitialSync|Statistics|SyncSettings> --data-root <目录> --output <PNG路径>。");
         }
 
         return new UiVerificationRequest(
@@ -46,10 +47,8 @@ internal static class UiVerificationFixture
     internal static readonly DateTime BusinessDate = new(2026, 7, 22, 12, 0, 0);
     internal static readonly DateTime HistoricalDate = BusinessDate.AddDays(-1);
 
-    internal static void Write(TimerDataPaths dataPaths)
+    internal static LongTermTask CreateLongTermTask()
     {
-        Directory.CreateDirectory(dataPaths.RootDirectory);
-
         LongTermTask longTermTask = LongTermTask.CreateLongTermTask();
         longTermTask.Id = "ui-verification-long-task";
         longTermTask.Name = "阅读";
@@ -67,6 +66,13 @@ internal static class UiVerificationFixture
             ProgressPercent = 70
         });
         longTermTask.DefaultPlannedHours = 2;
+        return longTermTask;
+    }
+
+    internal static void Write(TimerDataPaths dataPaths, bool includeLongTermTasks = true)
+    {
+        Directory.CreateDirectory(dataPaths.RootDirectory);
+        LongTermTask longTermTask = CreateLongTermTask();
 
         Dictionary<string, DailyEntry> entries = new()
         {
@@ -117,10 +123,13 @@ internal static class UiVerificationFixture
             dataPaths.PlanFilePath,
             JsonSerializer.Serialize(entries, options),
             Encoding.UTF8);
-        File.WriteAllText(
-            dataPaths.LongTaskFilePath,
-            JsonSerializer.Serialize(new List<LongTermTask> { longTermTask }, options),
-            Encoding.UTF8);
+        if (includeLongTermTasks)
+        {
+            File.WriteAllText(
+                dataPaths.LongTaskFilePath,
+                JsonSerializer.Serialize(new List<LongTermTask> { longTermTask }, options),
+                Encoding.UTF8);
+        }
         File.WriteAllText(dataPaths.CountFilePath, "95", Encoding.UTF8);
     }
 

@@ -98,6 +98,7 @@ public partial class MainWindow : Window
     private int _currentTaskIndex;
     private bool _isLoadingEntry = true;
     private bool _isLoadingLongTermTasks;
+    private bool _hasLongTermTaskSnapshot;
     private bool _isUpdatingTotalPlan;
     private bool _isApplyingRemoteSync;
     private bool _isWindowLoaded;
@@ -382,13 +383,16 @@ public partial class MainWindow : Window
                 JsonSerializer.Serialize(pair.Value, JsonOptions),
                 dailyUpdatedAtUtc))
             .ToList();
-        snapshots.Add(new TimerSyncSnapshot(
-            "long-term-tasks",
-            "default",
-            JsonSerializer.Serialize(
-                _longTermTasks.Where(task => !task.IsEmpty).ToList(),
-                JsonOptions),
-            longTasksUpdatedAtUtc));
+        if (_hasLongTermTaskSnapshot)
+        {
+            snapshots.Add(new TimerSyncSnapshot(
+                "long-term-tasks",
+                "default",
+                JsonSerializer.Serialize(
+                    _longTermTasks.Where(task => !task.IsEmpty).ToList(),
+                    JsonOptions),
+                longTasksUpdatedAtUtc));
+        }
         return snapshots;
     }
 
@@ -1457,6 +1461,11 @@ public partial class MainWindow : Window
 
     internal void RenderVerificationPng(UiVerificationScenario scenario, string outputPath)
     {
+        if (scenario == UiVerificationScenario.InitialSync)
+        {
+            VerifyInitialLongTermTaskSync();
+        }
+
         CompactPanel.Visibility = Visibility.Collapsed;
         ExpandedPanel.Visibility = Visibility.Visible;
         RootBorder.Background = ExpandedRootBackground;
@@ -1475,7 +1484,7 @@ public partial class MainWindow : Window
 
         SetLeftPaneMode(scenario switch
         {
-            UiVerificationScenario.LongTermTasks => LeftPaneMode.LongTermTasks,
+            UiVerificationScenario.LongTermTasks or UiVerificationScenario.InitialSync => LeftPaneMode.LongTermTasks,
             UiVerificationScenario.Statistics => LeftPaneMode.Statistics,
             _ => LeftPaneMode.Calendar
         });
@@ -1510,6 +1519,92 @@ public partial class MainWindow : Window
 
         using FileStream stream = File.Create(outputPath);
         encoder.Save(stream);
+    }
+
+    private void VerifyInitialLongTermTaskSync()
+    {
+        void Require(bool condition, string message)
+        {
+            if (!condition)
+            {
+                throw new InvalidDataException(message);
+            }
+        }
+
+        TimerSyncSnapshot? LongTaskSnapshot() => CaptureSyncSnapshots()
+            .SingleOrDefault(snapshot => snapshot.EntityType == "long-term-tasks");
+
+        Require(!File.Exists(_dataPaths.LongTaskFilePath) && LongTaskSnapshot() is null,
+            "新电脑缺少长期任务文件时不得生成空列表上传。");
+        SaveLongTermTasks();
+        Require(!File.Exists(_dataPaths.LongTaskFilePath) && LongTaskSnapshot() is null,
+            "未初始化的空列表不得被自动保存为主动清空。");
+
+        string payload = JsonSerializer.Serialize(
+            new List<LongTermTask> { UiVerificationFixture.CreateLongTermTask() }, JsonOptions);
+        ServerSyncEntity[] remoteChanges =
+        [
+            new()
+            {
+                EntityType = "long-term-tasks",
+                EntityId = "default",
+                PayloadJson = payload,
+                ServerSequence = 1,
+                UpdatedAtUtc = UiVerificationFixture.BusinessDate.ToUniversalTime(),
+                ClientVersion = 1,
+                DeviceId = "ui-verification-source"
+            }
+        ];
+        ApplyRemoteSyncChanges(remoteChanges);
+        LoadLongTermTasks();
+        Require(LongTaskSnapshot()?.PayloadJson == payload &&
+                _longTermTasks.Single().SubTasks.Select(task => task.ProgressPercent).SequenceEqual([35, 70]),
+            "首次接收后重新加载应保留任务及子项目进度。");
+
+        RemoveLongTaskBtn_Click(new Button { Tag = _longTermTasks.Single() }, new RoutedEventArgs());
+        Require(File.Exists(_dataPaths.LongTaskFilePath) &&
+                File.ReadAllText(_dataPaths.LongTaskFilePath, Encoding.UTF8) == "[]",
+            "主动删除最后一项必须持久化有效空列表。");
+        LoadLongTermTasks();
+        Require(LongTaskSnapshot()?.PayloadJson == "[]",
+            "重新加载后必须保留主动清空的同步语义。");
+        SaveLongTermTasks();
+        Require(File.ReadAllText($"{_dataPaths.LongTaskFilePath}.bak", Encoding.UTF8) == payload,
+            "清空应保留原任务备份，重复保存不得覆盖备份。");
+
+        foreach (string damagedJson in new[] { "{broken", "null", "[null]" })
+        {
+            File.WriteAllText(_dataPaths.LongTaskFilePath, damagedJson, Encoding.UTF8);
+            LoadLongTermTasks();
+            Require(LongTaskSnapshot() is null, "读取失败不得生成清空操作。");
+            ApplyRemoteSyncChanges(remoteChanges);
+            Require(File.ReadAllText($"{_dataPaths.LongTaskFilePath}.bak", Encoding.UTF8) == damagedJson,
+                "同步恢复前必须保留损坏的原文件。");
+        }
+
+        using (FileStream lockedFile = new(
+                   _dataPaths.LongTaskFilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            bool failed = false;
+            try
+            {
+                ApplyRemoteSyncChanges(remoteChanges);
+            }
+            catch (IOException)
+            {
+                failed = true;
+            }
+
+            Require(failed && LongTaskSnapshot() is null,
+                "远端任务保存失败必须向同步调用方报告，禁止提交游标或上传未落盘任务。");
+        }
+
+        ApplyRemoteSyncChanges(remoteChanges);
+        LoadLongTermTasks();
+        Require(LongTaskSnapshot()?.PayloadJson == payload &&
+                !File.Exists(_dataPaths.SyncStateFilePath) &&
+                !Directory.EnumerateFiles(_dataPaths.RootDirectory, "long_tasks.json.*.tmp").Any(),
+            "恢复重试必须成功，且隔离验证不得创建同步状态或遗留临时文件。");
     }
 
     private void VerifyHistoricalProblemNumberEditing()
@@ -2052,6 +2147,7 @@ public partial class MainWindow : Window
 
     private void LoadLongTermTasks()
     {
+        _hasLongTermTaskSnapshot = false;
         _isLoadingLongTermTasks = true;
         try
         {
@@ -2077,6 +2173,8 @@ public partial class MainWindow : Window
                     _longTermTasks.Add(task);
                 }
             }
+
+            _hasLongTermTaskSnapshot = true;
         }
         catch
         {
@@ -2095,29 +2193,60 @@ public partial class MainWindow : Window
             return;
         }
 
+        List<LongTermTask> tasksToSave = _longTermTasks
+            .Where(task => !task.IsEmpty)
+            .ToList();
+        if (tasksToSave.Count == 0 &&
+            !_hasLongTermTaskSnapshot &&
+            !_isApplyingRemoteSync)
+        {
+            return;
+        }
+
+        string path = _dataPaths.LongTaskFilePath;
+        string temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            List<LongTermTask> tasksToSave = _longTermTasks
-                .Where(task => !task.IsEmpty)
-                .ToList();
-
-            if (tasksToSave.Count == 0)
+            string json = JsonSerializer.Serialize(tasksToSave, JsonOptions);
+            if (!File.Exists(path) || File.ReadAllText(path, Encoding.UTF8) != json)
             {
-                if (File.Exists(_dataPaths.LongTaskFilePath))
+                File.WriteAllText(temporaryPath, json, Encoding.UTF8);
+                if (File.Exists(path))
                 {
-                    File.Delete(_dataPaths.LongTaskFilePath);
+                    File.Replace(temporaryPath, path, $"{path}.bak");
                 }
-
-                ScheduleSynchronizationAfterLocalChange();
-                return;
+                else
+                {
+                    File.Move(temporaryPath, path);
+                }
             }
 
-            string json = JsonSerializer.Serialize(tasksToSave, JsonOptions);
-            File.WriteAllText(_dataPaths.LongTaskFilePath, json, Encoding.UTF8);
+            _hasLongTermTaskSnapshot = true;
             ScheduleSynchronizationAfterLocalChange();
         }
-        catch
+        catch (Exception exception)
         {
+            _hasLongTermTaskSnapshot = false;
+            if (_isApplyingRemoteSync)
+            {
+                throw;
+            }
+
+            SetSyncStatus("同步：长期任务保存失败", isError: true);
+            SyncStatusTextBlock.ToolTip = exception.Message;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temporaryPath))
+                {
+                    File.Delete(temporaryPath);
+                }
+            }
+            catch
+            {
+            }
         }
     }
 

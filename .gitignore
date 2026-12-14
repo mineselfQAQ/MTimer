@@ -431,3 +431,5 @@ FodyWeavers.xsd
 /data/
 sync_config.json
 sync_state.json
+long_tasks.json.bak
+long_tasks.json.*.tmp

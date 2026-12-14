@@ -41,7 +41,9 @@ public partial class App : Application
             {
                 request = UiVerificationRequest.Parse(e.Args);
                 TimerDataPaths dataPaths = new(request.DataRoot);
-                UiVerificationFixture.Write(dataPaths);
+                UiVerificationFixture.Write(
+                    dataPaths,
+                    includeLongTermTasks: request.Scenario != UiVerificationScenario.InitialSync);
 
                 if (request.Scenario == UiVerificationScenario.SyncSettings)
                 {
