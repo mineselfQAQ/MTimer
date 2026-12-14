@@ -13,7 +13,8 @@ internal enum UiVerificationScenario
     InitialSync,
     Statistics,
     SyncSettings,
-    SyncFailure
+    SyncFailure,
+    StartupPlacement
 }
 
 internal sealed record UiVerificationRequest(
@@ -33,7 +34,7 @@ internal sealed record UiVerificationRequest(
             !Enum.TryParse(args[1], ignoreCase: true, out UiVerificationScenario scenario))
         {
             throw new ArgumentException(
-                "验证参数必须为 --verify-ui <Calendar|LongTermTasks|InitialSync|Statistics|SyncSettings|SyncFailure> --data-root <目录> --output <PNG路径>。");
+                "验证参数必须为 --verify-ui <Calendar|LongTermTasks|InitialSync|Statistics|SyncSettings|SyncFailure|StartupPlacement> --data-root <目录> --output <PNG路径>。");
         }
 
         return new UiVerificationRequest(

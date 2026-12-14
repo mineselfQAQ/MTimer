@@ -137,6 +137,7 @@ public partial class MainWindow : Window
         _selectedDate = _currentBusinessDate;
 
         InitializeComponent();
+        PositionAtPrimaryBottomRight(SystemParameters.WorkArea);
         PlanTaskItems.ItemsSource = _selectedTasks;
         LongTaskItems.ItemsSource = _longTermTasks;
         LongTaskFocusItems.ItemsSource = _longTermTasks;
@@ -1473,11 +1474,14 @@ public partial class MainWindow : Window
             VerifyInitialLongTermTaskSync();
         }
 
-        CompactPanel.Visibility = Visibility.Collapsed;
-        ExpandedPanel.Visibility = Visibility.Visible;
-        RootBorder.Background = ExpandedRootBackground;
-        RootBorder.Width = EXPANDED_WIDTH;
-        RootBorder.Height = EXPANDED_HEIGHT;
+        bool verifyStartup = scenario == UiVerificationScenario.StartupPlacement;
+        double renderWidth = verifyStartup ? COMPACT_WIDTH : EXPANDED_WIDTH;
+        double renderHeight = verifyStartup ? COMPACT_HEIGHT : EXPANDED_HEIGHT;
+        CompactPanel.Visibility = verifyStartup ? Visibility.Visible : Visibility.Collapsed;
+        ExpandedPanel.Visibility = verifyStartup ? Visibility.Collapsed : Visibility.Visible;
+        RootBorder.Background = verifyStartup ? CompactRootBackground : ExpandedRootBackground;
+        RootBorder.Width = renderWidth;
+        RootBorder.Height = renderHeight;
 
         if (scenario == UiVerificationScenario.Calendar)
         {
@@ -1496,8 +1500,8 @@ public partial class MainWindow : Window
             _ => LeftPaneMode.Calendar
         });
 
-        RootBorder.Measure(new Size(EXPANDED_WIDTH, EXPANDED_HEIGHT));
-        RootBorder.Arrange(new Rect(0, 0, EXPANDED_WIDTH, EXPANDED_HEIGHT));
+        RootBorder.Measure(new Size(renderWidth, renderHeight));
+        RootBorder.Arrange(new Rect(0, 0, renderWidth, renderHeight));
         RootBorder.UpdateLayout();
 
         if (scenario == UiVerificationScenario.Calendar)
@@ -1510,10 +1514,14 @@ public partial class MainWindow : Window
             VerifySyncFailureStatus();
             RootBorder.UpdateLayout();
         }
+        else if (verifyStartup)
+        {
+            VerifyStartupPlacement();
+        }
 
         RenderTargetBitmap bitmap = new(
-            (int)EXPANDED_WIDTH,
-            (int)EXPANDED_HEIGHT,
+            (int)renderWidth,
+            (int)renderHeight,
             96,
             96,
             PixelFormats.Pbgra32);
@@ -1531,6 +1539,34 @@ public partial class MainWindow : Window
 
         using FileStream stream = File.Create(outputPath);
         encoder.Save(stream);
+    }
+
+    private void VerifyStartupPlacement()
+    {
+        Rect primary = SystemParameters.WorkArea;
+        RequireUiVerification(
+            WindowStartupLocation == WindowStartupLocation.Manual &&
+            Left == Math.Max(primary.Left, primary.Right - COMPACT_WIDTH - 16) &&
+            Top == Math.Max(primary.Top, primary.Bottom - COMPACT_HEIGHT - 16),
+            $"小窗未定位到主屏工作区右下角（{primary}，启动坐标 {Left}, {Top}）。");
+        PositionAtPrimaryBottomRight(new Rect(-1000, 100, 200, 90));
+        RequireUiVerification(Left == -1000 && Top == 100, "工作区小于窗口时应贴齐工作区起点。");
+        PositionAtPrimaryBottomRight(primary);
+
+        IntPtr handle = new WindowInteropHelper(this).EnsureHandle();
+        IntPtr primaryMonitor = MonitorFromPoint(new NativePoint(), MONITOR_DEFAULTTONEAREST);
+        MonitorInfo monitor = new() { Size = Marshal.SizeOf<MonitorInfo>() };
+        RequireUiVerification(primaryMonitor != IntPtr.Zero && GetMonitorInfo(primaryMonitor, ref monitor),
+            "无法读取主屏的原生工作区。");
+        bool hasBounds = GetWindowRect(handle, out NativeRect bounds);
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        int rightInset = monitor.WorkArea.Right - bounds.Right;
+        int bottomInset = monitor.WorkArea.Bottom - bounds.Bottom;
+        RequireUiVerification(
+            hasBounds && bounds.Left >= monitor.WorkArea.Left && bounds.Top >= monitor.WorkArea.Top &&
+            Math.Abs(rightInset - 16 * dpi.DpiScaleX) <= 1 &&
+            Math.Abs(bottomInset - 16 * dpi.DpiScaleY) <= 1,
+            $"原生小窗未位于主屏右下角（右侧 {rightInset}px，下侧 {bottomInset}px）。");
     }
 
     private void VerifySyncFailureStatus()
@@ -1836,6 +1872,14 @@ public partial class MainWindow : Window
         return new Point(left + (Width / 2), top + (Height / 2));
     }
 
+    private void PositionAtPrimaryBottomRight(Rect workArea)
+    {
+        const double margin = 16;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = Math.Max(workArea.Left, workArea.Right - Width - margin);
+        Top = Math.Max(workArea.Top, workArea.Bottom - Height - margin);
+    }
+
     private void PositionWindowAroundCenter(Point center)
     {
         Rect workArea = GetWorkAreaForCenter(center);
@@ -1893,6 +1937,9 @@ public partial class MainWindow : Window
 
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo monitorInfo);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr window, out NativeRect bounds);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint
