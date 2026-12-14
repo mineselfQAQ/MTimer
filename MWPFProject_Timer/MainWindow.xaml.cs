@@ -103,6 +103,7 @@ public partial class MainWindow : Window
     private readonly TimerSyncConfigurationStore _syncConfigurationStore;
     private readonly TimerSyncFailureLog _syncFailureLog;
     private readonly CancellationTokenSource _syncCancellation = new();
+    private readonly SemaphoreSlim _syncCycleGate = new(1, 1);
     private readonly TimerSyncCoordinator? _syncCoordinator;
     private readonly DispatcherTimer? _syncTimer;
 
@@ -118,6 +119,7 @@ public partial class MainWindow : Window
     private bool _isLoadingEntry = true;
     private bool _isLoadingLongTermTasks;
     private bool _hasLongTermTaskSnapshot;
+    private long _longTaskLocalRevision;
     private bool _isUpdatingTotalPlan;
     private bool _isApplyingRemoteSync;
     private bool _isWindowLoaded;
@@ -128,6 +130,12 @@ public partial class MainWindow : Window
     private LeftPaneMode _leftPaneMode = LeftPaneMode.Calendar;
 
     private sealed record FreeTaskTransfer(PlanTask FreeTask, PlanTask TargetTask);
+
+    private delegate Task<TimerSynchronizationResult> FetchSyncResult(
+        IReadOnlyList<TimerSyncSnapshot> snapshots,
+        IReadOnlySet<string> deletionAuthoritativeEntityTypes,
+        bool waitForActiveSync,
+        CancellationToken cancellationToken);
 
     private enum LeftPaneMode
     {
@@ -306,30 +314,65 @@ public partial class MainWindow : Window
         _ = RunSyncAsync(force: true, waitForActiveSync: true);
     }
 
-    private async Task<bool> RunSyncAsync(bool force = false, bool waitForActiveSync = false)
+    private Task<bool> RunSyncAsync(bool force = false, bool waitForActiveSync = false)
     {
-        if (_syncCoordinator == null || (!force && _isSyncCooldown))
+        if (_syncCoordinator is not { } coordinator)
+        {
+            return Task.FromResult(false);
+        }
+
+        return RunSyncWithGateAsync(
+            coordinator.SynchronizeAsync, coordinator.CompletePull, force, waitForActiveSync, _syncCancellation.Token);
+    }
+
+    private async Task<bool> RunSyncWithGateAsync(
+        FetchSyncResult fetch,
+        Action<TimerSynchronizationResult> completePull,
+        bool force,
+        bool waitForActiveSync,
+        CancellationToken cancellationToken)
+    {
+        if (!force && _isSyncCooldown)
         {
             return false;
         }
 
-        IReadOnlyList<TimerSyncSnapshot> snapshots = CaptureSyncSnapshots();
-        CancellationToken cancellationToken = _syncCancellation.Token;
-        TimerSynchronizationResult result;
         try
         {
-            result = await _syncCoordinator.SynchronizeAsync(
-                snapshots,
-                _canInferDailyEntryDeletions
-                    ? DailyEntryDeletionAuthoritativeEntityTypes
-                    : NoDeletionAuthoritativeEntityTypes,
-                waitForActiveSync,
-                cancellationToken);
+            if (!await _syncCycleGate.WaitAsync(waitForActiveSync ? -1 : 0, cancellationToken))
+            {
+                return false;
+            }
+
+            try
+            {
+                return await RunSyncCycleAsync(fetch, completePull, waitForActiveSync, cancellationToken);
+            }
+            finally
+            {
+                _syncCycleGate.Release();
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             return false;
         }
+    }
+
+    private async Task<bool> RunSyncCycleAsync(
+        FetchSyncResult fetch,
+        Action<TimerSynchronizationResult> completePull,
+        bool waitForActiveSync,
+        CancellationToken cancellationToken)
+    {
+        long requestRevision = _longTaskLocalRevision;
+        TimerSynchronizationResult result = await fetch(
+            CaptureSyncSnapshots(),
+            _canInferDailyEntryDeletions
+                ? DailyEntryDeletionAuthoritativeEntityTypes
+                : NoDeletionAuthoritativeEntityTypes,
+            waitForActiveSync,
+            cancellationToken);
 
         if (result.WasBusy || cancellationToken.IsCancellationRequested)
         {
@@ -343,12 +386,19 @@ public partial class MainWindow : Window
         }
 
         IReadOnlyList<ServerSyncEntity> changes = result.PullResponse?.Changes ?? [];
+        if (requestRevision != _longTaskLocalRevision &&
+            changes.Any(change => change.EntityType == "long-term-tasks" && change.EntityId == "default"))
+        {
+            // 保留新保存的顺序，由排队中的同步上传最新列表后重新拉取。
+            return false;
+        }
+
         string stage = "apply-remote";
         try
         {
             bool dataChanged = ApplyRemoteSyncChanges(changes);
             stage = "save-pull-state";
-            _syncCoordinator.CompletePull(result);
+            completePull(result);
             stage = "refresh-local";
             RecordSyncAttempt(succeeded: true);
             ShowSyncConfigurationError();
@@ -1598,10 +1648,10 @@ public partial class MainWindow : Window
         VerifyTaskArrows(LongTaskFocusItems, 2, up: true, down: false);
         ClickTaskArrow(LongTaskFocusItems, 1, "TaskOrderUp");
         RequireUiVerification(_longTermTasks.SequenceEqual([algorithms, reading, framework]), "详情卡应能调整顺序。");
-        ClickTaskArrow(LongTaskItems, 1, "TaskOrderDown");
+        VerifySyncKeepsLongTaskReorder(() => ClickTaskArrow(LongTaskItems, 1, "TaskOrderDown"));
         RequireUiVerification(
             _longTermTasks.Select(task => task.Id).SequenceEqual([algorithms.Id, framework.Id, reading.Id]),
-            "快速卡应能调整顺序。");
+            "快速卡应能调整顺序，且同步后应保留此次排序。");
         SetLeftPaneMode(LeftPaneMode.Calendar);
 
         _dailyEntries.Clear();
@@ -1620,6 +1670,86 @@ public partial class MainWindow : Window
         VerifyLongTaskQuickLayout(0, titleLines: 2, summaryLines: 2);
         VerifyLongTaskQuickLayout(2, titleLines: 1, summaryLines: 1);
         RequireUiVerification(SyncStatusTextBlock.Visibility == Visibility.Collapsed, "正常状态应隐藏同步提示。");
+    }
+
+    private void VerifySyncKeepsLongTaskReorder(Action reorder)
+    {
+        Task verification = VerifySyncKeepsLongTaskReorderAsync(reorder).WaitAsync(TimeSpan.FromSeconds(5));
+        if (!verification.IsCompleted)
+        {
+            var frame = new DispatcherFrame();
+            verification.GetAwaiter().OnCompleted(() => frame.Continue = false);
+            Dispatcher.PushFrame(frame);
+        }
+
+        verification.GetAwaiter().GetResult();
+    }
+
+    private async Task VerifySyncKeepsLongTaskReorderAsync(Action reorder)
+    {
+        static string LongTaskPayload(IReadOnlyList<TimerSyncSnapshot> snapshots) =>
+            snapshots.Single(snapshot => snapshot.EntityType == "long-term-tasks").PayloadJson;
+
+        static TimerSynchronizationResult Pull(string payload, long cursor) => new()
+        {
+            Succeeded = true,
+            PullResponse = new SyncPullResponse
+            {
+                ServerCursor = cursor,
+                Changes =
+                [
+                    new ServerSyncEntity
+                    {
+                        EntityType = "long-term-tasks",
+                        EntityId = "default",
+                        PayloadJson = payload,
+                        ServerSequence = cursor
+                    }
+                ]
+            }
+        };
+
+        var committedCursors = new List<long>();
+        Task<bool> Run(FetchSyncResult fetch) => RunSyncWithGateAsync(
+            fetch, result => committedCursors.Add(result.PullResponse!.ServerCursor),
+            force: true, waitForActiveSync: true, CancellationToken.None);
+
+        string before = LongTaskPayload(CaptureSyncSnapshots());
+        var firstReply = new TaskCompletionSource<TimerSynchronizationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool> first = Run((snapshots, _, _, _) =>
+        {
+            RequireUiVerification(LongTaskPayload(snapshots) == before, "首轮同步应读取换位前的顺序。");
+            return firstReply.Task;
+        });
+
+        reorder();
+        string after = LongTaskPayload(CaptureSyncSnapshots());
+        RequireUiVerification(before != after, "箭头点击应在同步等待期间更新本地顺序。");
+
+        var nextSnapshot = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReply = new TaskCompletionSource<TimerSynchronizationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool> second = Run((snapshots, _, _, _) =>
+        {
+            nextSnapshot.SetResult(LongTaskPayload(snapshots));
+            return secondReply.Task;
+        });
+        RequireUiVerification(!nextSnapshot.Task.IsCompleted, "下一轮同步应等上一轮应用结束后再取快照。");
+
+        firstReply.SetResult(Pull(before, 1));
+        RequireUiVerification(!await first && committedCursors.Count == 0 &&
+                              File.ReadAllText(_dataPaths.LongTaskFilePath, Encoding.UTF8) == after,
+            "旧响应不得覆盖新排序或提交该轮游标。");
+        RequireUiVerification(await nextSnapshot.Task == after, "下一轮同步应携带最新排序。");
+        secondReply.SetResult(Pull(after, 2));
+        RequireUiVerification(await second && committedCursors.SequenceEqual([2L]),
+            "新顺序的响应应正常提交游标。");
+
+        RequireUiVerification(
+            await Run((_, _, _, _) => Task.FromResult(Pull(before, 3))) &&
+            committedCursors.SequenceEqual([2L, 3L]) &&
+            File.ReadAllText(_dataPaths.LongTaskFilePath, Encoding.UTF8) == before,
+            "同步期间没有本地改动时，应正常应用其他设备的排序。");
+        reorder();
     }
 
     private void VerifyLongTaskQuickLayout(int index, int titleLines, int summaryLines)
@@ -2469,6 +2599,11 @@ public partial class MainWindow : Window
                 else
                 {
                     File.Move(temporaryPath, path);
+                }
+
+                if (!_isApplyingRemoteSync)
+                {
+                    _longTaskLocalRevision++;
                 }
             }
 
