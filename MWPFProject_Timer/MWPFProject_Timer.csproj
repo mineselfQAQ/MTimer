@@ -12,6 +12,6 @@
     <Resource Include="Images\Timer.ico"/>
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\MTimer.Sync.Contracts\MTimer.Sync.Contracts.csproj" />
+    <EmbeddedResource Include="platform-config.json" LogicalName="MTimer.platform-config.json" />
   </ItemGroup>
 </Project>

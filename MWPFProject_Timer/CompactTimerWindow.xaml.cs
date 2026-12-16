@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -13,11 +15,16 @@ public partial class CompactTimerWindow : Window
 {
     private readonly CompactTimerStore store;
     private CompactState state;
+    private CompactTask? selectedTask;
+    private string? platformUrl;
+    private string? configurationError;
+    private string? statusMessage;
     private readonly DispatcherTimer pulse = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly Stopwatch elapsed = new();
     private bool syncing;
     private bool closed;
     private int ticks;
+    private long lastSeconds;
 
     public CompactTimerWindow() : this(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MCodexCore", "MTimer")) { }
@@ -35,11 +42,43 @@ public partial class CompactTimerWindow : Window
             state = state with { Active = null };
             store.Save(state);
         }
-        SetTasks();
+        ConfigurePlatform();
+        selectedTask = AvailableTasks().FirstOrDefault();
+        CurrentTaskName.Text = selectedTask?.Title ?? "自由学习";
         pulse.Tick += Pulse_Tick;
         Loaded += async (_, _) => { PlaceWindow(); pulse.Start(); await SyncAsync(); };
-        Closing += (_, _) => { StopSession(); closed = true; pulse.Stop(); };
+        Closing += (_, e) =>
+        {
+            StopSession();
+            if (state.Active is not null) { e.Cancel = true; return; }
+            closed = true;
+            pulse.Stop();
+        };
         UpdateDisplay();
+    }
+
+    private void ConfigurePlatform()
+    {
+        try
+        {
+            platformUrl = store.LoadPlatformUrl();
+            if (state.Outbox.Count > 0 &&
+                (string.IsNullOrWhiteSpace(state.PlatformUrl) ||
+                 !string.Equals(state.PlatformUrl.TrimEnd('/') + "/", platformUrl, StringComparison.OrdinalIgnoreCase)))
+            {
+                configurationError = "待上传记录属于其他地址，请先核对配置。";
+                return;
+            }
+            if (state.PlatformUrl != platformUrl)
+            {
+                state = state with { PlatformUrl = platformUrl };
+                store.Save(state);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            configurationError = "中台配置读取失败，请检查 platform-config.json。";
+        }
     }
 
     private void PlaceWindow()
@@ -49,21 +88,41 @@ public partial class CompactTimerWindow : Window
         Top = area.Bottom - Height - 16;
     }
 
-    private void SetTasks()
+    private CompactTask[] AvailableTasks() =>
+        state.Tasks.Where(t => t.Status is "pending" or "active").ToArray();
+
+    private void MoveCurrentTask(int direction)
     {
-        string previous = TaskSelector.Text;
-        string? id = (TaskSelector.SelectedItem as CompactTask)?.Id;
-        TaskSelector.ItemsSource = state.Tasks.Where(t => t.Status is "pending" or "active").ToArray();
-        TaskSelector.SelectedItem = TaskSelector.Items.Cast<CompactTask>().FirstOrDefault(t => t.Id == id);
-        if (TaskSelector.SelectedItem is null) TaskSelector.Text = previous;
+        var tasks = new CompactTask?[] { null }.Concat(AvailableTasks()).ToArray();
+        int index = Array.FindIndex(tasks, t => t?.Id == selectedTask?.Id);
+        if (index < 0) index = 0;
+        StopSession();
+        if (state.Active is not null) return;
+        selectedTask = tasks[(index + direction + tasks.Length) % tasks.Length];
+        CurrentTaskName.Text = selectedTask?.Title ?? "自由学习";
+        lastSeconds = 0;
+        statusMessage = null;
+        UpdateDisplay();
     }
+
+    private void TaskUpBtn_Click(object sender, RoutedEventArgs e) => MoveCurrentTask(-1);
+    private void TaskDownBtn_Click(object sender, RoutedEventArgs e) => MoveCurrentTask(1);
 
     private void UpdateDisplay()
     {
-        var seconds = elapsed.Elapsed.TotalSeconds;
-        Counter.Text = TimeSpan.FromSeconds((long)seconds).ToString(@"hh\:mm\:ss");
+        long seconds = state.Active is null ? lastSeconds : (long)elapsed.Elapsed.TotalSeconds;
+        Counter.Text = $"{seconds / 60:00}:{seconds % 60:00}";
+        CurrentTaskState.Text = configurationError ?? statusMessage ?? $"已进行{seconds / 60}分钟";
+        CurrentTaskState.Foreground = configurationError is not null || statusMessage is not null
+            ? Brushes.IndianRed : new SolidColorBrush(Color.FromRgb(0x2F, 0xB3, 0x44));
+        CompactIndicator.Background = configurationError is not null || statusMessage is not null
+            ? Brushes.IndianRed : state.Active is null ? Brushes.White : Brushes.LimeGreen;
+        CompactIndicator.ToolTip = configurationError ?? statusMessage ?? (state.Active is null ? "空闲" : "计时中");
         StartButton.IsEnabled = state.Active is null;
         StopButton.IsEnabled = state.Active is not null;
+        CurrentTaskName.IsReadOnly = state.Active is not null;
+        CompleteTaskBtn.IsEnabled = !syncing && configurationError is null &&
+            selectedTask is not null && selectedTask.Title == CurrentTaskName.Text.Trim();
     }
 
     private void Checkpoint()
@@ -86,25 +145,37 @@ public partial class CompactTimerWindow : Window
             if (++ticks % 10 == 0) await SyncAsync();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        { Status.Text = "本地保存失败，请检查磁盘。"; }
+        {
+            statusMessage = "本地保存失败";
+            UpdateDisplay();
+        }
     }
 
     private void Start_Click(object sender, RoutedEventArgs e)
     {
         if (state.Active is not null) return;
-        var task = TaskSelector.SelectedItem as CompactTask;
-        string title = TaskSelector.Text.Trim();
+        string title = CurrentTaskName.Text.Trim();
         if (string.IsNullOrWhiteSpace(title) || title.Length > 200)
-        { Status.Text = "请选择或输入任务名称。"; return; }
+        {
+            statusMessage = "请输入任务名称";
+            UpdateDisplay();
+            return;
+        }
         var now = DateTimeOffset.UtcNow;
         state = state with { Active = new(Guid.NewGuid().ToString("N"),
-            task?.Title == title ? task.Id : null, title, now, now, 0) };
+            selectedTask?.Title == title ? selectedTask.Id : null, title, now, now, 0) };
         try { store.Save(state); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        { state = state with { Active = null }; Status.Text = "无法保存计时。"; return; }
+        {
+            state = state with { Active = null };
+            statusMessage = "无法保存计时";
+            UpdateDisplay();
+            return;
+        }
         elapsed.Restart();
+        lastSeconds = 0;
+        statusMessage = null;
         UpdateDisplay();
-        Status.Text = "计时中";
     }
 
     private void StopSession()
@@ -123,10 +194,12 @@ public partial class CompactTimerWindow : Window
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             elapsed.Start();
-            Status.Text = "无法保存，计时继续";
+            statusMessage = "无法保存，计时继续";
+            UpdateDisplay();
             return;
         }
         state = next;
+        lastSeconds = active.Seconds;
         elapsed.Reset();
         UpdateDisplay();
     }
@@ -137,109 +210,141 @@ public partial class CompactTimerWindow : Window
         await SyncAsync();
     }
 
-    private void TaskSelector_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
-    {
-        if (state?.Active is not null && TaskSelector.SelectedItem is CompactTask task &&
-            task.Id != state.Active.TaskId)
-        {
-            StopSession();
-            Status.Text = "已停止上一项计时";
-        }
-    }
-
     private async Task SyncAsync()
     {
-        if (syncing || closed) return;
-        if (string.IsNullOrWhiteSpace(state.PlatformUrl))
-        { Status.Text = "右键配置中台地址"; return; }
+        if (syncing || closed || configurationError is not null || platformUrl is null) return;
         syncing = true;
-        string url = state.PlatformUrl;
+        UpdateDisplay();
         try
         {
-            using var client = new CompactPlatformClient(url);
+            using var client = new CompactPlatformClient(platformUrl);
             var tasks = await client.ReadTasksAsync();
-            if (closed || url != state.PlatformUrl) return;
-            if (!tasks.SequenceEqual(state.Tasks))
+            if (closed) return;
+            bool firstTasks = state.Tasks.Length == 0;
+            state = state with { Tasks = tasks };
+            if (state.Active is null)
             {
-                state = state with { Tasks = tasks };
-                if (state.Active is null) SetTasks();
-                store.Save(state);
+                if (selectedTask is not null)
+                    selectedTask = AvailableTasks().FirstOrDefault(t => t.Id == selectedTask.Id);
+                else if (firstTasks && CurrentTaskName.Text == "自由学习")
+                    selectedTask = AvailableTasks().FirstOrDefault();
+                if (selectedTask is not null) CurrentTaskName.Text = selectedTask.Title;
             }
+            store.Save(state);
             foreach (var entry in state.Outbox.ToArray())
             {
                 await client.UploadAsync(entry);
-                if (closed || url != state.PlatformUrl) return;
+                if (closed) return;
                 state.Outbox.RemoveAll(item => item.Id == entry.Id);
                 store.Save(state);
             }
-            Status.Text = state.Active is null ? "已同步" : "计时中 · 已连接";
+            statusMessage = null;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or
-            ArgumentException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-        { Status.Text = "同步失败，记录保留在本机"; }
-        finally { syncing = false; }
+            ArgumentException or IOException or UnauthorizedAccessException or JsonException or
+            InvalidOperationException or KeyNotFoundException)
+        {
+            statusMessage = "同步失败，记录保留在本机";
+        }
+        finally { syncing = false; UpdateDisplay(); }
     }
 
     private async void Sync_Click(object sender, RoutedEventArgs e) => await SyncAsync();
+
+    private async void CompleteTaskBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (syncing || configurationError is not null || platformUrl is null ||
+            selectedTask is not { } task || task.Title != CurrentTaskName.Text.Trim()) return;
+        StopSession();
+        if (state.Active is not null) return;
+        syncing = true;
+        UpdateDisplay();
+        try
+        {
+            using var client = new CompactPlatformClient(platformUrl);
+            var completed = await client.CompleteAsync(task);
+            state = state with { Tasks = state.Tasks.Select(t => t.Id == completed.Id ? completed : t).ToArray() };
+            store.Save(state);
+            selectedTask = AvailableTasks().FirstOrDefault();
+            CurrentTaskName.Text = selectedTask?.Title ?? "自由学习";
+            lastSeconds = 0;
+            statusMessage = null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or
+            ArgumentException or IOException or UnauthorizedAccessException or JsonException or
+            InvalidOperationException or KeyNotFoundException)
+        {
+            statusMessage = "完成失败，请同步后重试";
+            return;
+        }
+        finally { syncing = false; UpdateDisplay(); }
+        await SyncAsync();
+    }
 
     private void OpenPlanning_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            using var client = new CompactPlatformClient(state.PlatformUrl);
-            var uri = new Uri(new Uri(state.PlatformUrl.TrimEnd('/') + "/"), "?page=planning");
+            if (platformUrl is null) throw new InvalidOperationException();
+            var uri = new Uri(new Uri(platformUrl), "?page=planning");
             Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
         }
         catch (Exception ex) when (ex is ArgumentException or UriFormatException or
             System.ComponentModel.Win32Exception or InvalidOperationException)
-        { Status.Text = "请检查中台地址和浏览器设置"; }
-    }
-
-    private async void Configure_Click(object sender, RoutedEventArgs e)
-    {
-        var dialog = new Window { Title = "配置中台地址", Width = 380, Height = 150,
-            Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(12) };
-        var input = new System.Windows.Controls.TextBox { Text = state.PlatformUrl, Margin = new Thickness(0, 0, 0, 8) };
-        var save = new System.Windows.Controls.Button { Content = "保存", Width = 70 };
-        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "中台根地址" });
-        panel.Children.Add(input); panel.Children.Add(save);
-        save.Click += (_, _) =>
         {
-            try
-            {
-                if (state.Outbox.Count > 0 && input.Text.Trim() != state.PlatformUrl)
-                    throw new ArgumentException("请先同步待上传记录。");
-                using var client = new CompactPlatformClient(input.Text.Trim());
-                state = state with { PlatformUrl = input.Text.Trim() };
-                store.Save(state);
-                dialog.DialogResult = true;
-            }
-            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
-            { MessageBox.Show("地址无效或保存失败。", "配置中台地址", MessageBoxButton.OK, MessageBoxImage.Warning); }
-        };
-        dialog.Content = panel;
-        if (dialog.ShowDialog() == true) await SyncAsync();
+            statusMessage = "无法打开规划网页";
+            UpdateDisplay();
+        }
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
+
     private void Root_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.OriginalSource == RootBorder && e.LeftButton == MouseButtonState.Pressed) DragMove();
+        if (e.ClickCount == 1 && e.LeftButton == MouseButtonState.Pressed &&
+            e.OriginalSource is Border or Grid or TextBlock) DragMove();
+    }
+
+    private void VerifyConfigurationAndQueue()
+    {
+        string directory = Path.Combine(store.DirectoryPath, "config-check");
+        var fixture = new CompactTimerStore(directory);
+        var now = DateTimeOffset.UtcNow;
+        var entry = new CompactEntry("fixture-entry", null, "测试任务", "fixture-device",
+            now.AddMinutes(-1), now, 60);
+        fixture.Save(new CompactState("https://previous.example/platform/", "fixture-device",
+            [], [entry], null));
+        string configPath = Path.Combine(directory, "platform-config.json");
+        File.WriteAllText(configPath, """{"platformUrl":"https://new.example/platform/"}""");
+        var window = new CompactTimerWindow(directory);
+        var saved = fixture.Load();
+        if (window.configurationError is null || saved.PlatformUrl != "https://previous.example/platform/" ||
+            saved.Outbox.Count != 1 || saved.Outbox[0] != entry)
+            throw new InvalidDataException("地址变更时应保留待上传记录并暂停同步。");
+
+        const string invalid = "{";
+        File.WriteAllText(configPath, invalid);
+        bool rejected = false;
+        try { fixture.LoadPlatformUrl(); }
+        catch (JsonException) { rejected = true; }
+        if (!rejected || File.ReadAllText(configPath) != invalid)
+            throw new InvalidDataException("无效配置应报告错误并保留原文件。");
     }
 
     internal void RenderVerificationPng(string output)
     {
-        TaskSelector.ItemsSource = new[] { new CompactTask("fixture", "阅读技术文档", "active") };
-        TaskSelector.SelectedIndex = 0;
-        Counter.Text = "00:25:00";
-        Status.Text = "计时中 · 已连接";
-        StartButton.IsEnabled = false;
-        StopButton.IsEnabled = true;
-        RootBorder.Measure(new Size(300, 155));
-        RootBorder.Arrange(new Rect(0, 0, 300, 155));
+        VerifyConfigurationAndQueue();
+        if (platformUrl is null || configurationError is not null)
+            throw new InvalidDataException("中台配置验证失败。");
+        state = state with { Tasks = [new CompactTask("fixture", "阅读技术文档", "active")] };
+        selectedTask = null;
+        MoveCurrentTask(1);
+        if (selectedTask?.Id != "fixture" || new Uri(new Uri(platformUrl), "?page=planning").Query != "?page=planning")
+            throw new InvalidDataException("小窗任务切换或网页地址验证失败。");
+        RootBorder.Measure(new Size(256, 118));
+        RootBorder.Arrange(new Rect(0, 0, 256, 118));
         RootBorder.UpdateLayout();
-        var bitmap = new RenderTargetBitmap(300, 155, 96, 96, PixelFormats.Pbgra32);
+        var bitmap = new RenderTargetBitmap(256, 118, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(RootBorder);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
         var encoder = new PngBitmapEncoder();

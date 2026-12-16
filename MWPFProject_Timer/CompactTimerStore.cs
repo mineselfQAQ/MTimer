@@ -2,10 +2,16 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MWPFProject_Timer;
 
-internal record CompactTask(string Id, string Title, string Status);
+internal record CompactTask(string Id, string Title, string Status, long Version = 0, int Progress = 0)
+{
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalFields { get; init; }
+}
+internal record PlatformConfiguration(string PlatformUrl);
 internal record CompactPlanning(CompactTask[] Tasks);
 internal record CompactEntry(string Id, string? TaskId, string Title, string DeviceId,
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds);
@@ -17,6 +23,7 @@ internal record CompactState(string PlatformUrl, string DeviceId, CompactTask[] 
 internal sealed class CompactTimerStore
 {
     private readonly string path;
+    internal string DirectoryPath => Path.GetDirectoryName(path)!;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     internal CompactTimerStore(string directory)
     {
@@ -30,6 +37,22 @@ internal sealed class CompactTimerStore
         return JsonSerializer.Deserialize<CompactState>(File.ReadAllText(path), Json)
             ?? throw new InvalidDataException("计时数据无法读取，请保留原文件并检查。");
     }
+    internal string LoadPlatformUrl()
+    {
+        string configPath = Path.Combine(Path.GetDirectoryName(path)!, "platform-config.json");
+        if (!File.Exists(configPath))
+        {
+            using var defaults = typeof(CompactTimerStore).Assembly
+                .GetManifestResourceStream("MTimer.platform-config.json")
+                ?? throw new InvalidDataException("缺少默认中台配置。");
+            using var output = new FileStream(configPath, FileMode.CreateNew, FileAccess.Write);
+            defaults.CopyTo(output);
+        }
+
+        var config = JsonSerializer.Deserialize<PlatformConfiguration>(File.ReadAllText(configPath), Json)
+            ?? throw new InvalidDataException("中台配置无效。");
+        return CompactPlatformClient.NormalizeUrl(config.PlatformUrl);
+    }
     internal void Save(CompactState state)
     {
         var temp = path + ".tmp";
@@ -42,15 +65,19 @@ internal sealed class CompactPlatformClient : IDisposable
 {
     private readonly HttpClient http;
     private string? csrf;
-    internal CompactPlatformClient(string url)
+    internal static string NormalizeUrl(string url)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
             uri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(uri.UserInfo) ||
             !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
             throw new ArgumentException("请输入有效的中台地址。");
+        return uri.AbsoluteUri.TrimEnd('/') + "/";
+    }
+    internal CompactPlatformClient(string url)
+    {
         http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
-            BaseAddress = new Uri(uri.AbsoluteUri.TrimEnd('/') + "/"),
+            BaseAddress = new Uri(NormalizeUrl(url)),
             Timeout = TimeSpan.FromSeconds(15)
         };
     }
@@ -60,17 +87,25 @@ internal sealed class CompactPlatformClient : IDisposable
         return data?.Tasks ?? [];
     }
     internal async Task UploadAsync(CompactEntry entry)
+        => await PostAsync<CompactEntry, JsonElement>("api/planning/time-entries", entry);
+
+    internal async Task<CompactTask> CompleteAsync(CompactTask task)
+        => await PostAsync<CompactTask, CompactTask>("api/planning/tasks",
+            task with { Status = "completed", Progress = 100 });
+
+    private async Task<TResponse> PostAsync<TBody, TResponse>(string path, TBody body)
     {
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (csrf is null)
             {
                 var session = await http.GetFromJsonAsync<JsonElement>("api/session");
-                csrf = session.GetProperty("csrfToken").GetString();
+                csrf = session.GetProperty("csrfToken").GetString()
+                    ?? throw new InvalidDataException("中台未返回安全令牌。");
             }
-            using var request = new HttpRequestMessage(HttpMethod.Post, "api/planning/time-entries");
+            using var request = new HttpRequestMessage(HttpMethod.Post, path);
             request.Headers.Add("X-CSRF-TOKEN", csrf);
-            request.Content = JsonContent.Create(entry);
+            request.Content = JsonContent.Create(body);
             using var response = await http.SendAsync(request);
             if (response.StatusCode == System.Net.HttpStatusCode.BadRequest && attempt == 0)
             {
@@ -78,8 +113,10 @@ internal sealed class CompactPlatformClient : IDisposable
                 continue;
             }
             response.EnsureSuccessStatusCode();
-            return;
+            return await response.Content.ReadFromJsonAsync<TResponse>()
+                ?? throw new InvalidDataException("中台响应为空。");
         }
+        throw new HttpRequestException("中台安全令牌验证失败。");
     }
     public void Dispose() => http.Dispose();
 }
