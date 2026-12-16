@@ -1,4 +1,4 @@
-﻿using System.Configuration;
+using System.Configuration;
 using System.Data;
 using System.IO;
 using System.Threading;
@@ -17,6 +17,19 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        if (e.Args.Length == 4 && e.Args[0] == "--verify-compact" && e.Args[2] == "--output")
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try
+            {
+                var window = new CompactTimerWindow(e.Args[1]);
+                window.RenderVerificationPng(e.Args[3]);
+                Shutdown(0);
+            }
+            catch { Shutdown(1); }
+            return;
+        }
 
         bool isUiVerification = UiVerificationRequest.IsRequested(e.Args);
         if (!isUiVerification)
@@ -79,7 +92,7 @@ public partial class App : Application
             return;
         }
 
-        MainWindow mainWindow = new();
+        CompactTimerWindow mainWindow = new();
         MainWindow = mainWindow;
         mainWindow.Show();
     }
