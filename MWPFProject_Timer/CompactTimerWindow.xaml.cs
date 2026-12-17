@@ -37,12 +37,14 @@ public partial class CompactTimerWindow : Window
     private int ticks;
     private long lastSeconds;
 
-    public CompactTimerWindow() : this(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MCodexCore", "MTimer")) { }
+    public CompactTimerWindow() : this(CompactTimerDiagnostics.DefaultDataDirectory) { }
 
-    internal CompactTimerWindow(string directory, Func<string, CompactPlatformClient>? createPlatformClient = null)
+    internal CompactTimerWindow(
+        string directory,
+        Func<string, CompactPlatformClient>? createPlatformClient = null,
+        CompactTimerDiagnostics? diagnostics = null)
     {
-        diagnostics = new CompactTimerDiagnostics(directory);
+        this.diagnostics = diagnostics ?? new CompactTimerDiagnostics(directory);
         this.createPlatformClient = createPlatformClient ?? (url => new CompactPlatformClient(url));
         try
         {
@@ -51,7 +53,7 @@ public partial class CompactTimerWindow : Window
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
-            diagnostics.Write("startup.failed", "读取计时数据", "停止启动", ex);
+            this.diagnostics.Write("startup.failed", "读取计时数据", "停止启动", ex);
             throw;
         }
         InitializeComponent();
@@ -61,7 +63,7 @@ public partial class CompactTimerWindow : Window
             try { store.Save(next); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                diagnostics.Write("startup.failed", "保存恢复的计时记录", "保留原检查点并停止启动", ex);
+                this.diagnostics.Write("startup.failed", "保存恢复的计时记录", "保留原检查点并停止启动", ex);
                 throw;
             }
             state = next;

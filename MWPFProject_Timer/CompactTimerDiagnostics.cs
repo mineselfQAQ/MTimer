@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 
@@ -10,11 +11,28 @@ internal sealed class CompactTimerDiagnostics(string dataDirectory)
 {
     internal const long MaxFileBytes = 2 * 1024 * 1024;
     internal const string FileName = "diagnostics.jsonl";
+    internal static string DefaultDataDirectory { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MCodexCore", "MTimer");
+    private static readonly string? AppVersion = typeof(CompactTimerDiagnostics).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+    private readonly object writeLock = new();
     private readonly string directory = Path.Combine(dataDirectory, "logs");
     private readonly Dictionary<(string Event, string Stage, string Cause, int? Status), long> lastWritten = new();
 
     internal void Write(string eventName, string stage, string outcome, Exception? error = null,
-        int? failures = null, int? pending = null, long? elapsedMs = null, bool force = false)
+        int? failures = null, int? pending = null, long? elapsedMs = null, bool force = false,
+        bool includeProcess = false, bool includeStackTrace = false, int? exitCode = null)
+    {
+        lock (writeLock)
+        {
+            WriteCore(eventName, stage, outcome, error, failures, pending, elapsedMs, force,
+                includeProcess, includeStackTrace, exitCode);
+        }
+    }
+
+    private void WriteCore(string eventName, string stage, string outcome, Exception? error,
+        int? failures, int? pending, long? elapsedMs, bool force,
+        bool includeProcess, bool includeStackTrace, int? exitCode)
     {
         var http = error as HttpRequestException;
         int? status = http?.StatusCode is { } code ? (int)code : null;
@@ -35,10 +53,22 @@ internal sealed class CompactTimerDiagnostics(string dataDirectory)
             Stopwatch.GetElapsedTime(previous, now) < TimeSpan.FromMinutes(1))
             return;
 
+        string? stackTrace = includeStackTrace && error is not null
+            ? new StackTrace(error, fNeedFileInfo: false).ToString()
+            : null;
+        const int maxStackTraceLength = 16 * 1024;
+        if (stackTrace?.Length > maxStackTraceLength)
+            stackTrace = stackTrace[..maxStackTraceLength];
+
         var line = JsonSerializer.Serialize(new
         {
             timestamp = DateTimeOffset.UtcNow, eventName, stage, cause, outcome,
-            httpStatus = status, failures, pending, elapsedMs
+            httpStatus = status, failures, pending, elapsedMs,
+            processId = includeProcess ? (int?)Environment.ProcessId : null,
+            appVersion = includeProcess ? AppVersion : null,
+            exitCode,
+            exceptionType = includeStackTrace ? error?.GetType().FullName : null,
+            stackTrace
         }) + "\n";
         try
         {

@@ -13,6 +13,9 @@ public partial class App : Application
 {
     private static Mutex? _mainInstanceMutex;
     private static bool _ownsMainInstance;
+    private CompactTimerDiagnostics? appDiagnostics;
+    private bool compactTimerStarted;
+    private int fatalExceptionLogged;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -36,20 +39,6 @@ public partial class App : Application
         }
 
         bool isUiVerification = UiVerificationRequest.IsRequested(e.Args);
-        if (!isUiVerification)
-        {
-            _mainInstanceMutex = new Mutex(
-                initiallyOwned: true,
-                name: @"Local\MCodexCore.MTimer",
-                createdNew: out _ownsMainInstance);
-
-            if (!_ownsMainInstance)
-            {
-                Shutdown(0);
-                return;
-            }
-        }
-
         if (isUiVerification)
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -87,26 +76,93 @@ public partial class App : Application
             return;
         }
 
-        CompactTimerWindow mainWindow = new();
-        MainWindow = mainWindow;
-        mainWindow.Show();
+        StartCompactTimer();
+    }
+
+    private void StartCompactTimer()
+    {
+        string directory = CompactTimerDiagnostics.DefaultDataDirectory;
+        var diagnostics = new CompactTimerDiagnostics(directory);
+        appDiagnostics = diagnostics;
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnRuntimeUnhandledException;
+
+        try
+        {
+            _mainInstanceMutex = new Mutex(
+                initiallyOwned: true,
+                name: @"Local\MCodexCore.MTimer",
+                createdNew: out _ownsMainInstance);
+
+            if (!_ownsMainInstance)
+            {
+                Shutdown(0);
+                return;
+            }
+
+            var window = new CompactTimerWindow(directory, diagnostics: diagnostics);
+            MainWindow = window;
+            window.Show();
+
+            compactTimerStarted = true;
+            diagnostics.Write("app.started", "显示计时小窗", "启动成功",
+                force: true, includeProcess: true);
+        }
+        catch (Exception exception)
+        {
+            LogUnhandledException("应用启动", exception);
+            throw;
+        }
+    }
+
+    private void OnDispatcherUnhandledException(
+        object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+    {
+        LogUnhandledException("WPF 界面线程", e.Exception);
+    }
+
+    private void OnRuntimeUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        if (e.ExceptionObject is Exception exception)
+            LogUnhandledException(".NET 运行时", exception);
+    }
+
+    private void LogUnhandledException(string stage, Exception exception)
+    {
+        if (Interlocked.Exchange(ref fatalExceptionLogged, 1) != 0)
+            return;
+
+        appDiagnostics?.Write("app.unhandled_exception", stage, "记录未处理异常",
+            exception, force: true, includeProcess: true, includeStackTrace: true);
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
         try
         {
-            if (_ownsMainInstance)
+            if (compactTimerStarted && Volatile.Read(ref fatalExceptionLogged) == 0)
             {
-                _mainInstanceMutex?.ReleaseMutex();
+                appDiagnostics?.Write("app.exited", "应用退出", "完成退出",
+                    force: true, includeProcess: true, exitCode: e.ApplicationExitCode);
             }
         }
         finally
         {
-            _mainInstanceMutex?.Dispose();
-            _mainInstanceMutex = null;
-            _ownsMainInstance = false;
-            base.OnExit(e);
+            DispatcherUnhandledException -= OnDispatcherUnhandledException;
+            AppDomain.CurrentDomain.UnhandledException -= OnRuntimeUnhandledException;
+
+            try
+            {
+                if (_ownsMainInstance)
+                    _mainInstanceMutex?.ReleaseMutex();
+            }
+            finally
+            {
+                _mainInstanceMutex?.Dispose();
+                _mainInstanceMutex = null;
+                _ownsMainInstance = false;
+                base.OnExit(e);
+            }
         }
     }
 }
