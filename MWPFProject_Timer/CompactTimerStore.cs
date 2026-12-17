@@ -17,13 +17,18 @@ internal record CompactGoal(string Id, string Title, string Status);
 internal record CompactPlanning(CompactTask[] Tasks, CompactGoal[]? Goals = null);
 internal record CompactEntry(string Id, string? TaskId, string Title, string DeviceId,
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds,
-    string? GoalId = null, string? PlanDate = null);
+    string? GoalId = null, string? PlanDate = null, bool IsCheckpoint = false);
 internal record ActiveSession(string Id, string? TaskId, string Title, DateTimeOffset StartedAt,
-    DateTimeOffset Checkpoint, long Seconds, string? GoalId = null, string? TimeZoneId = null);
+    DateTimeOffset Checkpoint, long Seconds, string? GoalId = null, string? TimeZoneId = null,
+    bool IsCheckpoint = false, long LastQueuedSeconds = 0);
+internal record CompactRecordedEntry(string Id, string? TaskId, string Title,
+    DateTimeOffset? StartedAt, DateTimeOffset? EndedAt, long DurationSeconds, string? WorkDate = null);
 internal record CompactState(string PlatformUrl, string DeviceId, CompactTask[] Tasks,
-    List<CompactEntry> Outbox, ActiveSession? Active, CompactGoal[]? Goals = null);
+    List<CompactEntry> Outbox, ActiveSession? Active, CompactGoal[]? Goals = null,
+    CompactRecordedEntry[]? RecordedEntries = null);
 internal record CompactGoalTimeRequest(string GoalId, string PlanDate, CompactEntry Entry);
-internal record CompactGoalTimeResult(CompactTask? Task);
+internal record CompactCheckpointRequest(string WorkDate, CompactEntry Entry);
+internal record CompactGoalTimeResult(CompactTask? Task, CompactRecordedEntry? Entry = null);
 
 internal sealed class CompactTimerStore
 {
@@ -90,17 +95,34 @@ internal sealed class CompactPlatformClient : IDisposable
         await http.GetFromJsonAsync<CompactPlanning>("api/planning")
         ?? throw new InvalidDataException("中台未返回规划数据。");
 
-    internal async Task<CompactTask?> UploadAsync(CompactEntry entry)
+    internal async Task<CompactRecordedEntry[]> ReadTimeEntriesAsync(string day)
     {
+        var (from, until) = CompactBusinessDay.Range(day, TimeZoneInfo.Local);
+        string path = $"api/planning/time-entries?day={day}&from={Uri.EscapeDataString(from.ToString("O"))}&until={Uri.EscapeDataString(until.ToString("O"))}";
+        var entries = await http.GetFromJsonAsync<CompactRecordedEntry[]>(path)
+            ?? throw new InvalidDataException("中台未返回计时明细。");
+        return entries.Where(entry => entry.WorkDate is { } workDate
+            ? workDate == day
+            : entry.StartedAt < until && entry.EndedAt >= from).ToArray();
+    }
+
+    internal async Task<CompactGoalTimeResult> UploadAsync(CompactEntry entry)
+    {
+        // 业务日和检查点标记由服务端根据请求入口写入。
+        var payload = entry with { IsCheckpoint = false };
         if (entry.GoalId is not { } goalId)
         {
-            await PostAsync<CompactEntry, JsonElement>("api/planning/time-entries", entry);
-            return null;
+            if (entry.IsCheckpoint)
+                return await PostAsync<CompactCheckpointRequest, CompactGoalTimeResult>(
+                    "api/planning/time-checkpoints", new(entry.PlanDate!, payload));
+
+            var saved = await PostAsync<CompactEntry, CompactRecordedEntry>("api/planning/time-entries", payload);
+            return new(null, saved);
         }
         var date = entry.PlanDate ?? throw new InvalidDataException("目标计时缺少业务日期。");
-        var result = await PostAsync<CompactGoalTimeRequest, CompactGoalTimeResult>(
-            "api/planning/goal-time-entries", new(goalId, date, entry));
-        return result.Task;
+        return await PostAsync<CompactGoalTimeRequest, CompactGoalTimeResult>(
+            entry.IsCheckpoint ? "api/planning/goal-time-checkpoints" : "api/planning/goal-time-entries",
+            new(goalId, date, payload));
     }
 
     internal async Task<CompactTask> CompleteAsync(CompactTask task)

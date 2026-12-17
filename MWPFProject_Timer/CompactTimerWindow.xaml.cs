@@ -35,7 +35,9 @@ public partial class CompactTimerWindow : Window
     private bool syncing;
     private bool closed;
     private int ticks;
-    private long lastSeconds;
+    private ActiveSession? recoveredSelection;
+    private string? refreshedTimeDay;
+    private DateTimeOffset nextTimeRefresh;
 
     public CompactTimerWindow() : this(CompactTimerDiagnostics.DefaultDataDirectory) { }
 
@@ -57,7 +59,8 @@ public partial class CompactTimerWindow : Window
             throw;
         }
         InitializeComponent();
-        if (state.Active is { } recovered)
+        var recovered = state.Active;
+        if (recovered is not null)
         {
             var next = QueueSession(recovered);
             try { store.Save(next); }
@@ -70,6 +73,12 @@ public partial class CompactTimerWindow : Window
         }
         ConfigurePlatform();
         SelectTask(null);
+        if (recovered is not null && InCurrentBusinessDay(recovered))
+        {
+            recoveredSelection = recovered;
+            CurrentTaskName.Text = recovered.Title;
+            RefreshIdleSelection();
+        }
         pulse.Tick += async (_, _) => await PulseAsync();
         Loaded += async (_, _) => { PlaceWindow(); pulse.Start(); await SyncAsync(); };
         Closing += (_, e) =>
@@ -100,7 +109,7 @@ public partial class CompactTimerWindow : Window
             if (state.PlatformUrl != platformUrl)
             {
                 stage = "保存中台配置关联";
-                state = state with { PlatformUrl = platformUrl, Tasks = [], Goals = [] };
+                state = state with { PlatformUrl = platformUrl, Tasks = [], Goals = [], RecordedEntries = [] };
                 store.Save(state);
             }
         }
@@ -125,6 +134,7 @@ public partial class CompactTimerWindow : Window
 
     private void SelectTask(CompactTask? task, CompactGoal? goal = null)
     {
+        recoveredSelection = null;
         selectedTask = task;
         selectedGoal = goal;
         CurrentTaskName.Text = task?.Title ?? goal?.Title ?? FreeStudyTitle;
@@ -139,8 +149,13 @@ public partial class CompactTimerWindow : Window
             displayedDay = today;
             GoalPickerToggle.IsChecked = false;
             SelectTask(null);
-            lastSeconds = 0;
             return;
+        }
+        if (recoveredSelection is { } recovered && CurrentTaskName.Text == recovered.Title)
+        {
+            var restoredTask = AvailableTasks().FirstOrDefault(task => task.Id == recovered.TaskId)
+                ?? AvailableTasks().FirstOrDefault(task => recovered.GoalId is not null && task.GoalId == recovered.GoalId);
+            if (restoredTask is not null) SelectTask(restoredTask);
         }
         if (selectedTask is { } previous)
         {
@@ -174,7 +189,6 @@ public partial class CompactTimerWindow : Window
         SelectTask(task, task is null ? goal : null);
         GoalPickerToggle.IsChecked = false;
         GoalList.SelectedIndex = -1;
-        lastSeconds = 0;
         statusMessage = null;
         UpdateDisplay();
     }
@@ -201,7 +215,6 @@ public partial class CompactTimerWindow : Window
         int index = Array.FindIndex(tasks, t => t?.Id == selectedTask?.Id);
         if (index < 0) index = 0;
         SelectTask(tasks[(index + direction + tasks.Length) % tasks.Length]);
-        lastSeconds = 0;
         statusMessage = null;
         UpdateDisplay();
     }
@@ -212,8 +225,8 @@ public partial class CompactTimerWindow : Window
     private void UpdateDisplay()
     {
         RefreshIdleSelection();
-        long seconds = state.Active is null ? lastSeconds : (long)elapsed.Elapsed.TotalSeconds;
-        Counter.Text = $"{seconds / 3600:00}:{seconds / 60 % 60:00}";
+        long seconds = GetDailySeconds(CompactBusinessDay.Current());
+        Counter.Text = FormatCounter(seconds);
         bool syncWarning = consecutiveSyncFailures >= SyncWarningThreshold;
         string? errorLabel = configurationError is not null ? "配置异常"
             : syncSaveFailed ? "本地保存失败"
@@ -239,24 +252,85 @@ public partial class CompactTimerWindow : Window
         CompleteTaskBtn.IsEnabled = CanComplete();
     }
 
-    private void Checkpoint()
+    private static string FormatCounter(long seconds) => $"{seconds / 3600:00}:{seconds / 60 % 60:00}";
+
+    private static bool InCurrentBusinessDay(ActiveSession session)
     {
-        if (state.Active is not { } active) return;
-        state = state with { Active = active with
+        var (from, until) = CompactBusinessDay.Range(CompactBusinessDay.Current(), TimeZoneInfo.Local);
+        return session.StartedAt < until && session.Checkpoint >= from;
+    }
+
+    private static CompactRecordedEntry ToRecorded(CompactEntry entry, string? resolvedTaskId = null) =>
+        new(entry.Id, resolvedTaskId ?? entry.TaskId, entry.Title, entry.StartedAt, entry.EndedAt,
+            entry.DurationSeconds, entry.PlanDate);
+
+    private long GetDailySeconds(string day)
+    {
+        string title = CurrentTaskName.Text.Trim();
+        var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
+        string? taskId = state.Active?.TaskId ?? (selectedTask?.Title == title ? selectedTask.Id : restored?.TaskId);
+        string? goalId = state.Active?.GoalId ?? (selectedTask?.Title == title ? selectedTask.GoalId : null)
+            ?? (selectedGoal?.Title == title ? selectedGoal.Id : restored?.GoalId);
+
+        if (goalId is not null && (state.Active is not null || taskId is null))
         {
-            Checkpoint = active.StartedAt.Add(elapsed.Elapsed),
-            Seconds = (long)elapsed.Elapsed.TotalSeconds
-        }};
-        store.Save(state);
+            taskId = state.Tasks.Where(task => task.PlanDate == day && task.GoalId == goalId && task.Status != "cancelled")
+                .OrderBy(task => task.Id != taskId).ThenBy(task => task.Priority).ThenBy(task => task.Id, StringComparer.Ordinal)
+                .FirstOrDefault()?.Id ?? taskId;
+        }
+
+        var totals = new Dictionary<string, long>(StringComparer.Ordinal);
+        var recorded = (state.RecordedEntries ?? []).ToDictionary(entry => entry.Id, StringComparer.Ordinal);
+        void Count(CompactRecordedEntry entry, string? localGoal)
+        {
+            bool matches = taskId is not null && entry.TaskId == taskId
+                || goalId is not null && localGoal == goalId && (entry.TaskId is null || taskId is null)
+                || taskId is null && goalId is null && entry.TaskId is null && localGoal is null && entry.Title == title;
+            if (!matches) return;
+            long seconds = CompactBusinessDay.SecondsOnDay(entry, day, TimeZoneInfo.Local);
+            if (!totals.TryGetValue(entry.Id, out long previous) || seconds > previous)
+                totals[entry.Id] = seconds;
+        }
+
+        foreach (var entry in recorded.Values) Count(entry, null);
+        void CountLocal(CompactEntry entry)
+        {
+            var local = ToRecorded(entry);
+            if (recorded.TryGetValue(entry.Id, out var saved)) local = local with { TaskId = saved.TaskId };
+            Count(local, entry.GoalId);
+        }
+        foreach (var entry in state.Outbox) CountLocal(entry);
+        if (state.Active is { } active)
+            foreach (var entry in CompactBusinessDay.CreateEntries(active, state.DeviceId)) CountLocal(entry);
+        return totals.Values.Sum();
+    }
+
+    private bool Checkpoint(TimeSpan duration)
+    {
+        if (state.Active is not { } active) return false;
+        active = active with
+        {
+            Checkpoint = active.StartedAt.Add(duration),
+            Seconds = (long)duration.TotalSeconds
+        };
+        var next = state with { Active = active };
+        bool queued = active.IsCheckpoint && active.Seconds - active.LastQueuedSeconds >= 60;
+        if (queued)
+        {
+            next = AddToQueue(next, active) with { Active = active with { LastQueuedSeconds = active.Seconds } };
+        }
+        store.Save(next);
+        state = next;
+        return queued;
     }
 
     private async Task PulseAsync()
     {
         try
         {
+            bool queued = Checkpoint(elapsed.Elapsed);
             UpdateDisplay();
-            Checkpoint();
-            if (++ticks % 10 == 0) await SyncAsync();
+            if (++ticks % 10 == 0 || queued) await SyncAsync();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -280,9 +354,10 @@ public partial class CompactTimerWindow : Window
         }
         var now = DateTimeOffset.UtcNow;
         var task = selectedTask is { } current && current.Title == title ? current : null;
-        var goalId = task?.GoalId ?? (selectedGoal is { } goal && goal.Title == title ? goal.Id : null);
+        var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
+        var goalId = task?.GoalId ?? (selectedGoal is { } goal && goal.Title == title ? goal.Id : restored?.GoalId);
         state = state with { Active = new(Guid.NewGuid().ToString("N"),
-            task?.Id, title, now, now, 0, goalId, TimeZoneInfo.Local.Id) };
+            task?.Id ?? restored?.TaskId, title, now, now, 0, goalId, TimeZoneInfo.Local.Id, IsCheckpoint: true) };
         try { store.Save(state); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -293,25 +368,42 @@ public partial class CompactTimerWindow : Window
             return;
         }
         elapsed.Restart();
-        lastSeconds = 0;
         statusMessage = null;
         UpdateDisplay();
     }
 
-    private CompactState QueueSession(ActiveSession session) => state with
-    {
-        Active = null,
-        Outbox = [.. state.Outbox, .. CompactBusinessDay.CreateEntries(session, state.DeviceId)]
-    };
+    private CompactState QueueSession(ActiveSession session) => AddToQueue(state, session) with { Active = null };
 
-    private void StopSession()
+    private static CompactState AddToQueue(CompactState current, ActiveSession session)
+    {
+        var entries = CompactBusinessDay.CreateEntries(session, current.DeviceId);
+        if (session.IsCheckpoint && session.LastQueuedSeconds > 0)
+        {
+            var previous = session with
+            {
+                Seconds = session.LastQueuedSeconds,
+                Checkpoint = session.StartedAt.AddSeconds(session.LastQueuedSeconds)
+            };
+            var durations = CompactBusinessDay.CreateEntries(previous, current.DeviceId)
+                .ToDictionary(entry => entry.Id, entry => entry.DurationSeconds, StringComparer.Ordinal);
+            entries = entries.Where(entry => !durations.TryGetValue(entry.Id, out long seconds)
+                || seconds < entry.DurationSeconds);
+        }
+        var snapshots = entries.ToArray();
+        var ids = snapshots.Select(entry => entry.Id).ToHashSet(StringComparer.Ordinal);
+        return current with { Outbox = [.. current.Outbox.Where(entry => !ids.Contains(entry.Id)), .. snapshots] };
+    }
+
+    private void StopSession() => StopSession(elapsed.Elapsed);
+
+    private void StopSession(TimeSpan duration)
     {
         if (state.Active is null) return;
         elapsed.Stop();
         var active = state.Active with
         {
-            Checkpoint = state.Active.StartedAt.Add(elapsed.Elapsed),
-            Seconds = (long)elapsed.Elapsed.TotalSeconds
+            Checkpoint = state.Active.StartedAt.Add(duration),
+            Seconds = (long)duration.TotalSeconds
         };
         var next = QueueSession(active);
         try { store.Save(next); }
@@ -324,7 +416,6 @@ public partial class CompactTimerWindow : Window
             return;
         }
         state = next;
-        lastSeconds = active.Seconds;
         elapsed.Reset();
         UpdateDisplay();
     }
@@ -355,8 +446,8 @@ public partial class CompactTimerWindow : Window
             foreach (var entry in state.Outbox.ToArray())
             {
                 stage = "上传计时";
-                CompactTask? savedTask;
-                try { savedTask = await client.UploadAsync(entry); }
+                CompactGoalTimeResult result;
+                try { result = await client.UploadAsync(entry); }
                 catch (HttpRequestException ex) when (ex.StatusCode is
                     HttpStatusCode.BadRequest or HttpStatusCode.Conflict or HttpStatusCode.NotFound)
                 {
@@ -367,16 +458,40 @@ public partial class CompactTimerWindow : Window
                     continue;
                 }
                 if (closed) return;
+                var savedTask = result.Task;
+                var recordedEntry = result.Entry ?? (!entry.IsCheckpoint && savedTask is not null
+                    ? ToRecorded(entry, savedTask.Id) : null);
+                var cachedEntries = state.RecordedEntries;
+                if (recordedEntry is not null && !string.IsNullOrEmpty(recordedEntry.Id))
+                    cachedEntries = [.. (cachedEntries ?? []).Where(item => item.Id != recordedEntry.Id), recordedEntry];
+                else if (entry.IsCheckpoint && cachedEntries is not null)
+                    cachedEntries = cachedEntries.Where(item => item.Id != entry.Id).ToArray();
+
                 var next = state with
                 {
-                    Outbox = state.Outbox.Where(item => item.Id != entry.Id).ToList(),
+                    Outbox = state.Outbox.Where(item => item != entry).ToList(),
                     Tasks = savedTask is null ? state.Tasks
-                        : [.. state.Tasks.Where(task => task.Id != savedTask.Id), savedTask]
+                        : [.. state.Tasks.Where(task => task.Id != savedTask.Id), savedTask],
+                    RecordedEntries = cachedEntries
                 };
                 stage = "保存上传结果";
                 store.Save(next);
                 state = next;
                 UpdateDisplay();
+            }
+
+            string day = CompactBusinessDay.Current();
+            if (refreshedTimeDay != day || DateTimeOffset.UtcNow >= nextTimeRefresh)
+            {
+                stage = "读取当天计时";
+                var entries = await client.ReadTimeEntriesAsync(day);
+                if (closed) return;
+                stage = "保存当天计时缓存";
+                var withEntries = state with { RecordedEntries = entries };
+                store.Save(withEntries);
+                state = withEntries;
+                refreshedTimeDay = day;
+                nextTimeRefresh = DateTimeOffset.UtcNow.AddMinutes(1);
             }
             if (rejected)
             {
@@ -400,7 +515,7 @@ public partial class CompactTimerWindow : Window
             InvalidOperationException or KeyNotFoundException)
         {
             if (closed) return;
-            bool saveFailed = stage is "保存规划缓存" or "保存上传结果";
+            bool saveFailed = stage is "保存规划缓存" or "保存上传结果" or "保存当天计时缓存";
             string detail = saveFailed ? $"{stage}失败。" : $"{stage}失败，将自动重试。";
             RecordSyncFailure(stage, detail, ex, duration.ElapsedMilliseconds, saveFailed);
         }
@@ -435,7 +550,6 @@ public partial class CompactTimerWindow : Window
             stage = "保存任务完成结果";
             state = state with { Tasks = state.Tasks.Select(t => t.Id == completed.Id ? completed : t).ToArray() };
             store.Save(state);
-            lastSeconds = 0;
             statusMessage = null;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or
@@ -593,15 +707,118 @@ public partial class CompactTimerWindow : Window
         ];
         foreach (var (seconds, expected) in counterCases)
         {
-            lastSeconds = seconds;
-            UpdateDisplay();
-            if (Counter.Text != expected)
+            if (FormatCounter(seconds) != expected)
                 throw new InvalidDataException($"计时 {seconds} 秒应显示为 {expected}。");
         }
+        state = state with { RecordedEntries = [new("elapsed", "fixture", "阅读技术文档", null, null, 4980, today)] };
+        UpdateDisplay();
         SaveVerificationPng(Path.ChangeExtension(output, ".elapsed.png"));
 
+        await VerifyDailyRecoveryAsync(output);
         await VerifySyncAsync(output);
         VerifyDiagnosticRotation();
+    }
+
+    private async Task VerifyDailyRecoveryAsync(string output)
+    {
+        var fixture = new CompactTimerStore(Path.Combine(store.DirectoryPath, "daily-recovery"));
+        var platform = fixture.LoadPlatformUrl();
+        string day = CompactBusinessDay.Current();
+        var (from, until) = CompactBusinessDay.Range(day, TimeZoneInfo.Local);
+        var start = from.AddHours(1);
+        var task = new CompactTask("daily-task", "心核汇总", "active", PlanDate: day);
+        var session = new ActiveSession("daily-session", task.Id, task.Title, start, start, 0,
+            TimeZoneId: TimeZoneInfo.Local.Id, IsCheckpoint: true);
+        fixture.Save(new(platform, "daily-device", [task], [], null));
+        var manual = new CompactRecordedEntry("manual", task.Id, task.Title, null, null, 420, day);
+        var uploads = new List<CompactEntry>();
+        CompactRecordedEntry? uploaded = null;
+        bool offline = false;
+        TaskCompletionSource? uploadStarted = null;
+        TaskCompletionSource? releaseUpload = null;
+        CompactPlatformClient CreateClient(string url) => new(url,
+            new VerificationHttpHandler(async (request, cancellationToken) =>
+            {
+                string path = request.RequestUri!.AbsolutePath.Split("/api/")[^1];
+                if (path == "planning")
+                    return JsonResponse(offline ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK,
+                        JsonSerializer.Serialize(new CompactPlanning([task])));
+                if (path == "session") return JsonResponse(HttpStatusCode.OK, """{"csrfToken":"fixture"}""");
+                if (path == "planning/time-entries" && request.Method == HttpMethod.Get)
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(
+                        uploaded is null ? new[] { manual } : new[] { manual, uploaded },
+                        new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                if (path != "planning/time-checkpoints")
+                    throw new InvalidDataException($"未预期的检查点请求 {path}");
+
+                var checkpoint = await request.Content!.ReadFromJsonAsync<CompactCheckpointRequest>(cancellationToken)
+                    ?? throw new InvalidDataException("未收到检查点请求。");
+                uploads.Add(checkpoint.Entry);
+                if (releaseUpload is not null)
+                {
+                    uploadStarted?.SetResult();
+                    await releaseUpload.Task;
+                }
+                uploaded = ToRecorded(checkpoint.Entry);
+                return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new CompactGoalTimeResult(null, uploaded),
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            }));
+
+        var window = new CompactTimerWindow(fixture.DirectoryPath, CreateClient);
+        await window.SyncAsync();
+        window.SelectTask(task);
+        window.UpdateDisplay();
+        if (window.Counter.Text != "00:07" || fixture.Load().RecordedEntries?.Single() != manual)
+            throw new InvalidDataException("启动同步应读取并保存当天已有投入。");
+
+        window.state = window.state with { Active = session };
+        if (window.Checkpoint(TimeSpan.FromSeconds(59)) || !window.Checkpoint(TimeSpan.FromSeconds(60)))
+            throw new InvalidDataException("活跃会话应在满一分钟后入队。");
+        uploadStarted = new();
+        releaseUpload = new();
+        var syncing = window.SyncAsync();
+        await uploadStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (!window.Checkpoint(TimeSpan.FromSeconds(120)))
+            throw new InvalidDataException("活跃会话应在下一分钟再次入队。");
+        releaseUpload.SetResult();
+        await syncing;
+        releaseUpload = null;
+        if (fixture.Load().Outbox.Single().DurationSeconds != 120 || uploads.Single().DurationSeconds != 60)
+            throw new InvalidDataException("旧上传响应不得移除正在排队的更新检查点。");
+        if (window.Checkpoint(TimeSpan.FromSeconds(145)))
+            throw new InvalidDataException("不足一分钟的尾数应先留在活动检查点。");
+
+        // 模拟进程丢弃内存状态，隔离进程退出时不能再由旧窗口执行结算。
+        window.state = window.state with { Active = null };
+        window.Close();
+        offline = true;
+        var reopened = new CompactTimerWindow(fixture.DirectoryPath, CreateClient);
+        await reopened.SyncAsync();
+        if (reopened.selectedTask?.Id != task.Id || reopened.GetDailySeconds(day) != 565 ||
+            reopened.Counter.Text != "00:09" || fixture.Load().Outbox.Single().DurationSeconds != 145 ||
+            fixture.Load().Active is not null)
+            throw new InvalidDataException("断网重开应恢复任务和最后检查点，合并同 ID 的中台快照。");
+        if (!ReadDiagnostics(fixture.DirectoryPath).Any(item =>
+            item.GetProperty("eventName").GetString() == "sync.failed"))
+            throw new InvalidDataException("断网失败应写入诊断日志。");
+        reopened.SaveVerificationPng(Path.ChangeExtension(output, ".daily-recovery.png"));
+
+        offline = false;
+        await reopened.SyncAsync();
+        if (uploads.Count != 2 || uploads[0].Id != uploads[1].Id || uploads[1].DurationSeconds != 145 ||
+            reopened.GetDailySeconds(day) != 565 || fixture.Load().Outbox.Count != 0)
+            throw new InvalidDataException("恢复同步应以同一 ID 上传尾数且累计保持不变。");
+
+        var crossing = session with { StartedAt = until.AddSeconds(-30), Checkpoint = until.AddSeconds(31), Seconds = 61 };
+        var pieces = CompactBusinessDay.CreateEntries(crossing, "daily-device").ToArray();
+        if (pieces.Length != 2 || pieces[0].PlanDate != day || pieces[0].Id == pieces[1].Id ||
+            pieces[0].DurationSeconds != 30 || pieces[1].DurationSeconds != 31)
+            throw new InvalidDataException("活动检查点跨凌晨四点应生成两个独立业务日的稳定 ID。");
+
+        reopened.state = reopened.state with { Active = session with { Id = "stop" } };
+        reopened.StopSession(TimeSpan.FromSeconds(25));
+        if (fixture.Load().Outbox.Single() is not { DurationSeconds: 25, IsCheckpoint: true })
+            throw new InvalidDataException("手动停止应把不足一分钟的尾数入队。");
     }
 
     private async Task VerifySyncAsync(string output)
@@ -634,6 +851,7 @@ public partial class CompactTimerWindow : Window
                     case "session":
                         return JsonResponse(HttpStatusCode.OK, """{"csrfToken":"PRIVATE-CSRF"}""");
                     case "planning/time-entries":
+                        if (request.Method == HttpMethod.Get) return JsonResponse(HttpStatusCode.OK, "[]");
                         var entry = await request.Content!.ReadFromJsonAsync<CompactEntry>(cancellationToken);
                         uploads.Add(entry!.Id);
                         return JsonResponse(rejectFirstEntry && entry.Id == "first"

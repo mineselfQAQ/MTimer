@@ -8,6 +8,27 @@ internal static class CompactBusinessDay
 
     internal static string Format(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
+    internal static (DateTimeOffset From, DateTimeOffset Until) Range(string day, TimeZoneInfo zone)
+    {
+        var date = DateOnly.ParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        return (Boundary(date, zone), Boundary(date.AddDays(1), zone));
+    }
+
+    internal static long SecondsOnDay(CompactRecordedEntry entry, string day, TimeZoneInfo zone)
+    {
+        if (entry.WorkDate is { } explicitDay)
+            return explicitDay == day ? entry.DurationSeconds : 0;
+        if (entry.StartedAt is not { } start || entry.EndedAt is not { } end || end < start) return 0;
+        if (end == start) return Format(Of(start, zone)) == day ? entry.DurationSeconds : 0;
+
+        var (from, until) = Range(day, zone);
+        if (end <= from || start >= until) return 0;
+        long AllocatedThrough(DateTimeOffset instant) => instant >= end ? entry.DurationSeconds
+            : instant <= start ? 0
+            : (long)((decimal)entry.DurationSeconds * (instant - start).Ticks / (end - start).Ticks);
+        return AllocatedThrough(until) - AllocatedThrough(from);
+    }
+
     private static DateOnly Of(DateTimeOffset instant, TimeZoneInfo zone)
     {
         var date = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant, zone).DateTime);
@@ -27,7 +48,7 @@ internal static class CompactBusinessDay
     internal static IEnumerable<CompactEntry> CreateEntries(ActiveSession session, string deviceId)
     {
         if (session.Seconds <= 0) yield break;
-        if (session.GoalId is not { } goalId)
+        if (session.GoalId is null && !session.IsCheckpoint)
         {
             yield return new(session.Id, session.TaskId, session.Title, deviceId,
                 session.StartedAt, session.Checkpoint, session.Seconds);
@@ -47,8 +68,10 @@ internal static class CompactBusinessDay
                 ? session.Seconds
                 : (end - session.StartedAt).Ticks / TimeSpan.TicksPerSecond;
             if (cumulative > allocated)
-                yield return new($"{session.Id}-{segment}", date == startDay ? session.TaskId : null,
-                    session.Title, deviceId, cursor, end, cumulative - allocated, goalId, Format(date));
+                yield return new(session.IsCheckpoint ? $"{session.Id}-{Format(date)}" : $"{session.Id}-{segment}",
+                    session.GoalId is null || date == startDay ? session.TaskId : null,
+                    session.Title, deviceId, cursor, end, cumulative - allocated, session.GoalId, Format(date),
+                    session.IsCheckpoint);
 
             allocated = cumulative;
             cursor = end;
