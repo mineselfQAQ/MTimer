@@ -28,6 +28,14 @@ MTimer 是 .NET 8 WPF 桌面计时器。默认显示置顶、可拖动的 256×1
 若待上传记录所属地址与新配置不一致，程序暂停同步并保留记录。请核对配置后再重启。
 本机配置和计时数据不应提交到 Git。
 
+### 本机诊断日志
+
+小窗的运行诊断写入 `%LOCALAPPDATA%\MCodexCore\MTimer\logs\diagnostics.jsonl`，
+可用文本编辑器或 PowerShell 的 `Get-Content` 查看。日志记录关键失败的 UTC 时间、
+阶段、原因和后续处理。同步事件还记录可用的 HTTP 状态、失败轮数和待上传数量。
+首次同步失败即留痕，第 3 次失败和恢复也会单独记录。同类错误限频，两个日志文件
+各最多 512 KiB，上一份文件后缀为 `.1`。诊断日志留在本机，不上传中台。
+
 计时器通过中台的规划和计时接口工作。旧版独立 Docker 同步服务、协议项目及部署脚本已移除。
 此前部署的服务和数据库不会由 MTimer 自动删除。
 
@@ -48,4 +56,6 @@ dotnet run --project MWPFProject_Timer -- --verify-compact TEMP_DIRECTORY --outp
 小窗验证使用独立临时目录，在进程内渲染默认、长期目标下拉、当天任务及同步状态的 PNG。
 同步场景用模拟响应验证首次失败、连续失败、有待上传记录及恢复，其他场景检查跨日拆分、
 异常恢复和旧队列读取。验证不联网，也不操作已启动的计时器。
+验证过程还会读取临时数据目录内产生的 JSONL 记录，检查首次超时、HTTP 拒绝、
+本地保存失败和恢复，以及限频、轮转和日志不可写时的业务行为。
 完整窗口可使用 `--verify-ui <Calendar|LongTermTasks|Statistics|TaskReorder|StartupPlacement> --data-root <临时目录> --output <PNG路径>` 验证。
