@@ -213,7 +213,7 @@ public partial class CompactTimerWindow : Window
     {
         RefreshIdleSelection();
         long seconds = state.Active is null ? lastSeconds : (long)elapsed.Elapsed.TotalSeconds;
-        Counter.Text = $"{seconds / 60:00}:{seconds % 60:00}";
+        Counter.Text = $"{seconds / 3600:00}:{seconds / 60 % 60:00}";
         bool syncWarning = consecutiveSyncFailures >= SyncWarningThreshold;
         string? errorLabel = configurationError is not null ? "配置异常"
             : syncSaveFailed ? "本地保存失败"
@@ -581,6 +581,25 @@ public partial class CompactTimerWindow : Window
         if (selectedTask?.Id != "fixture" || new Uri(new Uri(platform), "?page=planning").Query != "?page=planning")
             throw new InvalidDataException("小窗任务切换或网页地址验证失败。");
         SaveVerificationPng(Path.ChangeExtension(output, ".today.png"));
+
+        (int Seconds, string Expected)[] counterCases =
+        [
+            (7, "00:00"),
+            (7 * 60, "00:07"),
+            (3599, "00:59"),
+            (3600, "01:00"),
+            (25 * 3600, "25:00"),
+            (3600 + 23 * 60, "01:23")
+        ];
+        foreach (var (seconds, expected) in counterCases)
+        {
+            lastSeconds = seconds;
+            UpdateDisplay();
+            if (Counter.Text != expected)
+                throw new InvalidDataException($"计时 {seconds} 秒应显示为 {expected}。");
+        }
+        SaveVerificationPng(Path.ChangeExtension(output, ".elapsed.png"));
+
         await VerifySyncAsync(output);
         VerifyDiagnosticRotation();
     }
