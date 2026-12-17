@@ -3,9 +3,10 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="MTimer" Width="256" Height="118" WindowStyle="None"
         AllowsTransparency="True" Background="Transparent"
-        ResizeMode="NoResize" Topmost="True"
+        ResizeMode="NoResize" Topmost="True" PreviewKeyDown="Window_PreviewKeyDown"
         MinWidth="256" MaxWidth="256" MinHeight="118" MaxHeight="118">
     <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVisibility"/>
         <Style x:Key="MiniButton" TargetType="Button">
             <Setter Property="Width" Value="22"/>
             <Setter Property="Height" Value="22"/>
@@ -41,9 +42,15 @@
             </Button>
             <StackPanel Grid.Row="1" Grid.Column="1" VerticalAlignment="Center">
                 <TextBlock Text="当前任务:" Foreground="#1B1E22" FontSize="14" FontWeight="SemiBold"/>
-                <TextBox x:Name="CurrentTaskName" Text="自由学习" Background="Transparent"
-                         BorderThickness="0" Padding="0" Foreground="#1B1E22" FontSize="13"
-                         Margin="0,2,8,0"/>
+                <DockPanel LastChildFill="True" Margin="0,2,3,0">
+                    <ToggleButton x:Name="GoalPickerToggle" DockPanel.Dock="Right" Width="21" Height="19"
+                                  Margin="3,0,0,0" Padding="0" Content="▾"
+                                  ToolTip="选择长期目标" AutomationProperties.Name="选择长期目标"
+                                  Checked="GoalPickerToggle_Checked"/>
+                    <TextBox x:Name="CurrentTaskName" Text="自由学习" Background="Transparent"
+                             BorderThickness="0" Padding="0" Foreground="#1B1E22" FontSize="13"
+                             VerticalContentAlignment="Center"/>
+                </DockPanel>
                 <TextBlock x:Name="CurrentTaskState" Text="已进行0分钟" Foreground="#2FB344"
                            FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
             </StackPanel>
@@ -73,6 +80,17 @@
                     </Grid>
                 </Button>
             </StackPanel>
+            <Border Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Panel.ZIndex="1"
+                    Margin="0,-17,6,3" Padding="2" Background="White" BorderBrush="#A8ADB2"
+                    BorderThickness="1" Visibility="{Binding IsChecked, ElementName=GoalPickerToggle,
+                    Converter={StaticResource BoolToVisibility}}">
+                <Grid>
+                    <TextBlock x:Name="NoGoalsText" Text="暂无可选长期目标" Margin="4,2" Visibility="Collapsed"/>
+                    <ListBox x:Name="GoalList" BorderThickness="0" DisplayMemberPath="Title"
+                             AutomationProperties.Name="长期目标" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                             SelectionChanged="GoalList_SelectionChanged"/>
+                </Grid>
+            </Border>
         </Grid>
         <Border.ContextMenu>
             <ContextMenu>

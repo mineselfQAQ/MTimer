@@ -6,19 +6,24 @@ using System.Text.Json.Serialization;
 
 namespace MWPFProject_Timer;
 
-internal record CompactTask(string Id, string Title, string Status, long Version = 0, int Progress = 0)
+internal record CompactTask(string Id, string Title, string Status, long Version = 0, int Progress = 0,
+    string? PlanDate = null, string? GoalId = null, int Priority = 3)
 {
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalFields { get; init; }
 }
 internal record PlatformConfiguration(string PlatformUrl);
-internal record CompactPlanning(CompactTask[] Tasks);
+internal record CompactGoal(string Id, string Title, string Status);
+internal record CompactPlanning(CompactTask[] Tasks, CompactGoal[]? Goals = null);
 internal record CompactEntry(string Id, string? TaskId, string Title, string DeviceId,
-    DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds);
+    DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds,
+    string? GoalId = null, string? PlanDate = null);
 internal record ActiveSession(string Id, string? TaskId, string Title, DateTimeOffset StartedAt,
-    DateTimeOffset Checkpoint, long Seconds);
+    DateTimeOffset Checkpoint, long Seconds, string? GoalId = null, string? TimeZoneId = null);
 internal record CompactState(string PlatformUrl, string DeviceId, CompactTask[] Tasks,
-    List<CompactEntry> Outbox, ActiveSession? Active);
+    List<CompactEntry> Outbox, ActiveSession? Active, CompactGoal[]? Goals = null);
+internal record CompactGoalTimeRequest(string GoalId, string PlanDate, CompactEntry Entry);
+internal record CompactGoalTimeResult(CompactTask? Task);
 
 internal sealed class CompactTimerStore
 {
@@ -81,13 +86,22 @@ internal sealed class CompactPlatformClient : IDisposable
             Timeout = TimeSpan.FromSeconds(15)
         };
     }
-    internal async Task<CompactTask[]> ReadTasksAsync()
+    internal async Task<CompactPlanning> ReadPlanningAsync() =>
+        await http.GetFromJsonAsync<CompactPlanning>("api/planning")
+        ?? throw new InvalidDataException("中台未返回规划数据。");
+
+    internal async Task<CompactTask?> UploadAsync(CompactEntry entry)
     {
-        var data = await http.GetFromJsonAsync<CompactPlanning>("api/planning");
-        return data?.Tasks ?? [];
+        if (entry.GoalId is not { } goalId)
+        {
+            await PostAsync<CompactEntry, JsonElement>("api/planning/time-entries", entry);
+            return null;
+        }
+        var date = entry.PlanDate ?? throw new InvalidDataException("目标计时缺少业务日期。");
+        var result = await PostAsync<CompactGoalTimeRequest, CompactGoalTimeResult>(
+            "api/planning/goal-time-entries", new(goalId, date, entry));
+        return result.Task;
     }
-    internal async Task UploadAsync(CompactEntry entry)
-        => await PostAsync<CompactEntry, JsonElement>("api/planning/time-entries", entry);
 
     internal async Task<CompactTask> CompleteAsync(CompactTask task)
         => await PostAsync<CompactTask, CompactTask>("api/planning/tasks",
