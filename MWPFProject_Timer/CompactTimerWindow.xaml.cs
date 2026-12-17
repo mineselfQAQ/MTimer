@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,7 +15,9 @@ namespace MWPFProject_Timer;
 
 public partial class CompactTimerWindow : Window
 {
+    private const int SyncWarningThreshold = 3;
     private readonly CompactTimerStore store;
+    private readonly Func<string, CompactPlatformClient> createPlatformClient;
     private CompactState state;
     private CompactTask? selectedTask;
     private CompactGoal? selectedGoal;
@@ -22,6 +26,9 @@ public partial class CompactTimerWindow : Window
     private string? platformUrl;
     private string? configurationError;
     private string? statusMessage;
+    private int consecutiveSyncFailures;
+    private bool syncSaveFailed;
+    private string? syncIssue;
     private readonly DispatcherTimer pulse = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly Stopwatch elapsed = new();
     private bool syncing;
@@ -32,9 +39,10 @@ public partial class CompactTimerWindow : Window
     public CompactTimerWindow() : this(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MCodexCore", "MTimer")) { }
 
-    internal CompactTimerWindow(string directory)
+    internal CompactTimerWindow(string directory, Func<string, CompactPlatformClient>? createPlatformClient = null)
     {
         store = new CompactTimerStore(directory);
+        this.createPlatformClient = createPlatformClient ?? (url => new CompactPlatformClient(url));
         state = store.Load();
         InitializeComponent();
         if (state.Active is { } recovered)
@@ -45,7 +53,7 @@ public partial class CompactTimerWindow : Window
         }
         ConfigurePlatform();
         SelectTask(null);
-        pulse.Tick += Pulse_Tick;
+        pulse.Tick += async (_, _) => await PulseAsync();
         Loaded += async (_, _) => { PlaceWindow(); pulse.Start(); await SyncAsync(); };
         Closing += (_, e) =>
         {
@@ -183,12 +191,24 @@ public partial class CompactTimerWindow : Window
         RefreshIdleSelection();
         long seconds = state.Active is null ? lastSeconds : (long)elapsed.Elapsed.TotalSeconds;
         Counter.Text = $"{seconds / 60:00}:{seconds % 60:00}";
-        CurrentTaskState.Text = configurationError ?? statusMessage ?? $"已进行{seconds / 60}分钟";
-        CurrentTaskState.Foreground = configurationError is not null || statusMessage is not null
-            ? Brushes.IndianRed : new SolidColorBrush(Color.FromRgb(0x2F, 0xB3, 0x44));
-        CompactIndicator.Background = configurationError is not null || statusMessage is not null
-            ? Brushes.IndianRed : state.Active is null ? Brushes.White : Brushes.LimeGreen;
-        CompactIndicator.ToolTip = configurationError ?? statusMessage ?? (state.Active is null ? "空闲" : "计时中");
+        bool syncWarning = consecutiveSyncFailures >= SyncWarningThreshold;
+        string? errorLabel = configurationError is not null ? "配置异常"
+            : syncSaveFailed ? "本地保存失败"
+            : statusMessage ?? (syncWarning ? "同步异常" : null);
+        string? pending = state.Outbox.Count > 0 ? $"待上传 {state.Outbox.Count} 条" : null;
+        CurrentTaskState.Text = errorLabel is null
+            ? pending ?? $"已进行{seconds / 60}分钟"
+            : pending is null ? errorLabel : $"{errorLabel} · {pending}";
+        string detail = configurationError ?? (syncSaveFailed ? syncIssue : null) ?? statusMessage
+            ?? (syncWarning ? syncIssue : null)
+            ?? (pending is not null ? "计时记录已保存在本机，将自动上传。" : null)
+            ?? (state.Active is null ? "空闲" : "计时中");
+        CurrentTaskState.Foreground = errorLabel is not null ? Brushes.IndianRed
+            : pending is not null ? Brushes.DarkGoldenrod : Brushes.ForestGreen;
+        CurrentTaskState.ToolTip = detail;
+        CompactIndicator.Background = errorLabel is not null ? Brushes.IndianRed
+            : state.Active is null ? Brushes.White : Brushes.LimeGreen;
+        CompactIndicator.ToolTip = detail;
         StartButton.IsEnabled = state.Active is null;
         StopButton.IsEnabled = state.Active is not null;
         CurrentTaskName.IsReadOnly = state.Active is not null;
@@ -207,7 +227,7 @@ public partial class CompactTimerWindow : Window
         store.Save(state);
     }
 
-    private async void Pulse_Tick(object? sender, EventArgs e)
+    private async Task PulseAsync()
     {
         try
         {
@@ -294,23 +314,26 @@ public partial class CompactTimerWindow : Window
         if (syncing || closed || configurationError is not null || platformUrl is null) return;
         syncing = true;
         UpdateDisplay();
+        string stage = "读取规划";
         try
         {
-            using var client = new CompactPlatformClient(platformUrl);
+            using var client = createPlatformClient(platformUrl);
             var planning = await client.ReadPlanningAsync();
             if (closed) return;
+            stage = "保存规划缓存";
             var refreshed = state with { Tasks = planning.Tasks, Goals = planning.Goals ?? [] };
             store.Save(refreshed);
             state = refreshed;
             bool rejected = false;
             foreach (var entry in state.Outbox.ToArray())
             {
+                stage = "上传计时";
                 CompactTask? savedTask;
                 try { savedTask = await client.UploadAsync(entry); }
                 catch (HttpRequestException ex) when (ex.StatusCode is
-                    System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Conflict or
-                    System.Net.HttpStatusCode.NotFound)
+                    HttpStatusCode.BadRequest or HttpStatusCode.Conflict or HttpStatusCode.NotFound)
                 {
+                    if (closed) return;
                     rejected = true;
                     continue;
                 }
@@ -321,18 +344,39 @@ public partial class CompactTimerWindow : Window
                     Tasks = savedTask is null ? state.Tasks
                         : [.. state.Tasks.Where(task => task.Id != savedTask.Id), savedTask]
                 };
+                stage = "保存上传结果";
                 store.Save(next);
                 state = next;
+                UpdateDisplay();
             }
-            statusMessage = rejected ? "部分记录未同步，已保留在本机" : null;
+            if (rejected)
+            {
+                RecordSyncFailure("部分计时记录被中台拒绝，将自动重试。");
+                return;
+            }
+
+            consecutiveSyncFailures = 0;
+            syncSaveFailed = false;
+            syncIssue = null;
+            statusMessage = null;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or
-            ArgumentException or IOException or UnauthorizedAccessException or JsonException or
+            ArgumentException or IOException or UnauthorizedAccessException or JsonException or InvalidDataException or
             InvalidOperationException or KeyNotFoundException)
         {
-            statusMessage = "同步失败，记录保留在本机";
+            if (closed) return;
+            bool saveFailed = stage is "保存规划缓存" or "保存上传结果";
+            string detail = saveFailed ? $"{stage}失败。" : $"{stage}失败，将自动重试。";
+            RecordSyncFailure(detail, saveFailed);
         }
         finally { syncing = false; if (!closed) UpdateDisplay(); }
+    }
+
+    private void RecordSyncFailure(string detail, bool saveFailed = false)
+    {
+        consecutiveSyncFailures++;
+        syncSaveFailed = saveFailed;
+        syncIssue = detail;
     }
 
     private async void Sync_Click(object sender, RoutedEventArgs e) => await SyncAsync();
@@ -346,7 +390,7 @@ public partial class CompactTimerWindow : Window
         UpdateDisplay();
         try
         {
-            using var client = new CompactPlatformClient(platformUrl);
+            using var client = createPlatformClient(platformUrl);
             var completed = await client.CompleteAsync(task);
             state = state with { Tasks = state.Tasks.Select(t => t.Id == completed.Id ? completed : t).ToArray() };
             store.Save(state);
@@ -415,7 +459,7 @@ public partial class CompactTimerWindow : Window
             throw new InvalidDataException("无效配置应报告错误并保留原文件。");
     }
 
-    internal void RenderVerificationPng(string output)
+    internal async Task RenderVerificationPngAsync(string output)
     {
         VerifyConfigurationAndQueue();
         if (platformUrl is null || configurationError is not null)
@@ -476,6 +520,120 @@ public partial class CompactTimerWindow : Window
         if (selectedTask?.Id != "fixture" || new Uri(new Uri(platform), "?page=planning").Query != "?page=planning")
             throw new InvalidDataException("小窗任务切换或网页地址验证失败。");
         SaveVerificationPng(Path.ChangeExtension(output, ".today.png"));
+        await VerifySyncAsync(output);
+    }
+
+    private async Task VerifySyncAsync(string output)
+    {
+        var fixture = new CompactTimerStore(Path.Combine(store.DirectoryPath, "sync"));
+        var platform = fixture.LoadPlatformUrl();
+        var now = DateTimeOffset.UtcNow;
+        var cachedTask = new CompactTask("cached", "缓存中的任务", "active", PlanDate: displayedDay);
+        var cachedGoal = new CompactGoal("cached-goal", "缓存中的长期目标", "active");
+        fixture.Save(new(platform, "fixture-device", [cachedTask], [], null, [cachedGoal]));
+
+        int planningRequests = 0;
+        var responses = new Queue<HttpStatusCode>();
+        var uploads = new List<string>();
+        bool rejectFirstEntry = true;
+        var window = new CompactTimerWindow(fixture.DirectoryPath, url =>
+            new CompactPlatformClient(url, new VerificationHttpHandler(async (request, cancellationToken) =>
+            {
+                string route = request.RequestUri!.AbsolutePath.Split("/api/")[^1];
+                switch (route)
+                {
+                    case "planning":
+                        planningRequests++;
+                        var status = responses.Dequeue();
+                        if (status == HttpStatusCode.RequestTimeout)
+                            throw new TaskCanceledException("模拟客户端请求超时");
+                        return JsonResponse(status, """
+                            {"tasks":[{"id":"remote","title":"同步后的任务","status":"active"}],"goals":[]}
+                            """);
+                    case "session":
+                        return JsonResponse(HttpStatusCode.OK, """{"csrfToken":"fixture"}""");
+                    case "planning/time-entries":
+                        var entry = await request.Content!.ReadFromJsonAsync<CompactEntry>(cancellationToken);
+                        uploads.Add(entry!.Id);
+                        return JsonResponse(rejectFirstEntry && entry.Id == "first"
+                            ? HttpStatusCode.Conflict : HttpStatusCode.OK, "{}");
+                    default:
+                        throw new InvalidOperationException($"未预期的验证请求 {route}");
+                }
+            })));
+
+        responses.Enqueue(HttpStatusCode.RequestTimeout);
+        responses.Enqueue(HttpStatusCode.ServiceUnavailable);
+        responses.Enqueue(HttpStatusCode.ServiceUnavailable);
+        await window.SyncAsync();
+        window.VerifySyncDisplay("已进行0分钟", red: false);
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".sync-first-failure.png"));
+
+        for (int tick = 0; tick < 9; tick++) await window.PulseAsync();
+        if (planningRequests != 1) throw new InvalidDataException("第十次时钟触发前不应自动重试。");
+        await window.PulseAsync();
+        if (planningRequests != 2) throw new InvalidDataException("第十次时钟触发应自动重试。");
+        window.VerifySyncDisplay("已进行0分钟", red: false);
+        await window.SyncAsync();
+        window.VerifySyncDisplay("同步异常", red: true);
+        if (window.AvailableTasks().Single() != cachedTask || window.state.Goals?.Single() != cachedGoal ||
+            fixture.Load().Tasks.Single() != cachedTask || fixture.Load().Goals?.Single() != cachedGoal)
+            throw new InvalidDataException("失败时应保留内存及磁盘中的规划缓存。");
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".sync-failed.png"));
+
+        var first = new CompactEntry("first", null, "待上传", "fixture-device", now.AddSeconds(-2), now, 2);
+        var second = first with { Id = "second" };
+        window.state = window.state with { Outbox = [first, second] };
+        fixture.Save(window.state);
+        window.UpdateDisplay();
+        window.VerifySyncDisplay("同步异常 · 待上传 2 条", red: true);
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".sync-pending.png"));
+
+        responses.Enqueue(HttpStatusCode.OK);
+        await window.SyncAsync();
+        window.VerifySyncDisplay("同步异常 · 待上传 1 条", red: true);
+        if (!uploads.SequenceEqual(["first", "second"]) || !fixture.Load().Outbox.SequenceEqual([first]))
+            throw new InvalidDataException("部分上传时应保留中台拒绝的原记录，并继续上传后续记录。");
+
+        rejectFirstEntry = false;
+        responses.Enqueue(HttpStatusCode.OK);
+        await window.SyncAsync();
+        window.VerifySyncDisplay("已进行0分钟", red: false);
+        if (!uploads.SequenceEqual(["first", "second", "first"]) || fixture.Load().Outbox.Count != 0 ||
+            fixture.Load().Tasks.Single().Id != "remote" || window.consecutiveSyncFailures != 0)
+            throw new InvalidDataException("恢复后应以原 ID 补传、刷新缓存、清空队列并重置失败次数。");
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".sync-recovered.png"));
+
+        responses.Enqueue(HttpStatusCode.ServiceUnavailable);
+        await window.SyncAsync();
+        window.VerifySyncDisplay("已进行0分钟", red: false);
+
+        window.state = window.state with { Outbox = [first] };
+        fixture.Save(window.state);
+        window.UpdateDisplay();
+        window.VerifySyncDisplay("待上传 1 条", red: false);
+        Directory.CreateDirectory(Path.Combine(fixture.DirectoryPath, "compact-timer.json.tmp"));
+        responses.Enqueue(HttpStatusCode.OK);
+        await window.SyncAsync();
+        window.VerifySyncDisplay("本地保存失败 · 待上传 1 条", red: true);
+        if (!fixture.Load().Outbox.SequenceEqual([first]))
+            throw new InvalidDataException("本地保存失败时应保留磁盘上的待上传记录。");
+    }
+
+    private void VerifySyncDisplay(string message, bool red)
+    {
+        if (CurrentTaskState.Text != message || (CompactIndicator.Background == Brushes.IndianRed) != red)
+            throw new InvalidDataException($"同步界面状态错误，应显示「{message}」。");
+    }
+
+    private static HttpResponseMessage JsonResponse(HttpStatusCode status, string json) =>
+        new(status) { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+
+    private sealed class VerificationHttpHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            send(request, token);
     }
 
     private void SaveVerificationPng(string output)

@@ -40,7 +40,7 @@
                 <Path Width="11" Height="8" Stretch="Uniform" Stroke="#1B1E22" StrokeThickness="1.8"
                       Data="M 1 1 L 5.5 6 L 10 1"/>
             </Button>
-            <StackPanel Grid.Row="1" Grid.Column="1" VerticalAlignment="Center">
+            <StackPanel Grid.Row="1" Grid.Column="1" Height="40" VerticalAlignment="Top">
                 <TextBlock Text="当前任务:" Foreground="#1B1E22" FontSize="14" FontWeight="SemiBold"/>
                 <DockPanel LastChildFill="True" Margin="0,2,3,0">
                     <ToggleButton x:Name="GoalPickerToggle" DockPanel.Dock="Right" Width="21" Height="19"
@@ -51,12 +51,13 @@
                              BorderThickness="0" Padding="0" Foreground="#1B1E22" FontSize="13"
                              VerticalContentAlignment="Center"/>
                 </DockPanel>
-                <TextBlock x:Name="CurrentTaskState" Text="已进行0分钟" Foreground="#2FB344"
-                           FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
             </StackPanel>
             <TextBlock x:Name="Counter" Grid.Row="1" Grid.Column="2" Text="00:00"
                        Foreground="Black" FontSize="24" FontWeight="Bold"
-                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                       HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,5,0,0"/>
+            <TextBlock x:Name="CurrentTaskState" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                       Text="已进行0分钟" Foreground="#2FB344" FontSize="12" FontWeight="SemiBold"
+                       Margin="0,0,6,0" VerticalAlignment="Bottom"/>
             <Border x:Name="CompactIndicator" Grid.Column="2" Width="8" Height="8"
                     Background="White" Margin="0,6,6,0" HorizontalAlignment="Right"
                     VerticalAlignment="Top" CornerRadius="1"/>

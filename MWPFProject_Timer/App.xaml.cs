@@ -14,7 +14,7 @@ public partial class App : Application
     private static Mutex? _mainInstanceMutex;
     private static bool _ownsMainInstance;
 
-    protected override void OnStartup(StartupEventArgs e)
+    protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
 
@@ -24,10 +24,14 @@ public partial class App : Application
             try
             {
                 var window = new CompactTimerWindow(e.Args[1]);
-                window.RenderVerificationPng(e.Args[3]);
+                await window.RenderVerificationPngAsync(e.Args[3]);
                 Shutdown(0);
             }
-            catch { Shutdown(1); }
+            catch (Exception exception)
+            {
+                File.WriteAllText(Path.Combine(e.Args[1], "ui-verification-error.txt"), exception.ToString());
+                Shutdown(1);
+            }
             return;
         }
 

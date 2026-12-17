@@ -78,9 +78,9 @@ internal sealed class CompactPlatformClient : IDisposable
             throw new ArgumentException("请输入有效的中台地址。");
         return uri.AbsoluteUri.TrimEnd('/') + "/";
     }
-    internal CompactPlatformClient(string url)
+    internal CompactPlatformClient(string url, HttpMessageHandler? handler = null)
     {
-        http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        http = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false })
         {
             BaseAddress = new Uri(NormalizeUrl(url)),
             Timeout = TimeSpan.FromSeconds(15)
