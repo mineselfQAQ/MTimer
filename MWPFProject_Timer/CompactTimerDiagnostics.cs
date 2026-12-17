@@ -8,7 +8,7 @@ namespace MWPFProject_Timer;
 
 internal sealed class CompactTimerDiagnostics(string dataDirectory)
 {
-    internal const long MaxFileBytes = 512 * 1024;
+    internal const long MaxFileBytes = 2 * 1024 * 1024;
     internal const string FileName = "diagnostics.jsonl";
     private readonly string directory = Path.Combine(dataDirectory, "logs");
     private readonly Dictionary<(string Event, string Stage, string Cause, int? Status), long> lastWritten = new();
