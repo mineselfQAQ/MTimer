@@ -523,19 +523,32 @@ public partial class CompactTimerWindow : Window
             Goals =
             [
                 new("algorithm", "算法题", "active"),
-                new("reading", "技术阅读", "pending"),
+                new("reading", "阅读", "pending"),
+                new("heart", "心核汇总", "active"),
+                new("framework", "MFramework搭建", "active"),
                 new("finished", "已完成目标", "completed")
             ]
         };
         if (CurrentTaskName.Text != FreeStudyTitle || AvailableTasks().Length != 1)
             throw new InvalidDataException("默认选择或当天任务筛选失败。");
         SaveVerificationPng(output);
+        var goalButtonPosition = GoalPickerToggle.TranslatePoint(new Point(), RootBorder);
+        var indicatorPosition = CompactIndicator.TranslatePoint(new Point(), RootBorder);
+        if (GoalPickerToggle.Content is not "+" ||
+            goalButtonPosition.X + GoalPickerToggle.ActualWidth > indicatorPosition.X ||
+            goalButtonPosition.Y != indicatorPosition.Y)
+            throw new InvalidDataException("长期目标加号应显示在小窗右上角的状态灯左侧。");
+
         GoalPickerToggle.IsChecked = true;
-        if (GoalList.Items.Count != 2) throw new InvalidDataException("长期目标筛选失败。");
+        if (GoalList.Items.Count != 4) throw new InvalidDataException("长期目标筛选失败。");
         SaveVerificationPng(Path.ChangeExtension(output, ".goals.png"));
-        GoalList.SelectedIndex = 0;
-        if (selectedGoal is null || state.Outbox.Count != 0 || AvailableTasks().Length != 1)
-            throw new InvalidDataException("选择长期目标时不应创建任务或计时。");
+        if (GoalList.ItemContainerGenerator.ContainerFromIndex(3) is not ListBoxItem fourthRow ||
+            fourthRow.TranslatePoint(new Point(0, fourthRow.ActualHeight), GoalList).Y > GoalList.ActualHeight)
+            throw new InvalidDataException("长期目标下拉应完整显示四行。");
+
+        GoalList.SelectedItem = GoalList.Items.Cast<CompactGoal>().Single(goal => goal.Id == "algorithm");
+        if (selectedGoal?.Id != "algorithm" || state.Outbox.Count != 0 || AvailableTasks().Length != 1)
+            throw new InvalidDataException("选择算法题时应切换目标，且不应创建任务或计时。");
 
         var start = new DateTimeOffset(2026, 12, 17, 3, 59, 50, TimeSpan.Zero);
         var session = new ActiveSession("recovery-fixture", "earlier-task", "算法题", start,

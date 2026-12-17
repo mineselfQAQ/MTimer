@@ -42,15 +42,9 @@
             </Button>
             <StackPanel Grid.Row="1" Grid.Column="1" Height="40" VerticalAlignment="Top">
                 <TextBlock Text="当前任务:" Foreground="#1B1E22" FontSize="14" FontWeight="SemiBold"/>
-                <DockPanel LastChildFill="True" Margin="0,2,3,0">
-                    <ToggleButton x:Name="GoalPickerToggle" DockPanel.Dock="Right" Width="21" Height="19"
-                                  Margin="3,0,0,0" Padding="0" Content="▾"
-                                  ToolTip="选择长期目标" AutomationProperties.Name="选择长期目标"
-                                  Checked="GoalPickerToggle_Checked"/>
-                    <TextBox x:Name="CurrentTaskName" Text="自由学习" Background="Transparent"
-                             BorderThickness="0" Padding="0" Foreground="#1B1E22" FontSize="13"
-                             VerticalContentAlignment="Center"/>
-                </DockPanel>
+                <TextBox x:Name="CurrentTaskName" Text="自由学习" MinHeight="19" Margin="0,2,3,0"
+                         Background="Transparent" BorderThickness="0" Padding="0"
+                         Foreground="#1B1E22" FontSize="13" VerticalContentAlignment="Center"/>
             </StackPanel>
             <TextBlock x:Name="Counter" Grid.Row="1" Grid.Column="2" Text="00:00"
                        Foreground="Black" FontSize="24" FontWeight="Bold"
@@ -58,6 +52,11 @@
             <TextBlock x:Name="CurrentTaskState" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
                        Text="已进行0分钟" Foreground="#2FB344" FontSize="12" FontWeight="SemiBold"
                        Margin="0,0,6,0" VerticalAlignment="Bottom"/>
+            <ToggleButton x:Name="GoalPickerToggle" Grid.Column="2" Width="19" Height="19"
+                          Margin="0,6,18,0" Padding="0" Content="+"
+                          HorizontalAlignment="Right" VerticalAlignment="Top"
+                          ToolTip="选择长期目标" AutomationProperties.Name="选择长期目标"
+                          Checked="GoalPickerToggle_Checked"/>
             <Border x:Name="CompactIndicator" Grid.Column="2" Width="8" Height="8"
                     Background="White" Margin="0,6,6,0" HorizontalAlignment="Right"
                     VerticalAlignment="Top" CornerRadius="1"/>
@@ -81,15 +80,24 @@
                     </Grid>
                 </Button>
             </StackPanel>
-            <Border Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Panel.ZIndex="1"
-                    Margin="0,-17,6,3" Padding="2" Background="White" BorderBrush="#A8ADB2"
+            <Border Grid.Row="1" Grid.RowSpan="2" Grid.Column="1" Grid.ColumnSpan="2" Panel.ZIndex="1"
+                    Margin="0,0,6,3" Padding="2" Background="White" BorderBrush="#A8ADB2"
                     BorderThickness="1" Visibility="{Binding IsChecked, ElementName=GoalPickerToggle,
                     Converter={StaticResource BoolToVisibility}}">
                 <Grid>
                     <TextBlock x:Name="NoGoalsText" Text="暂无可选长期目标" Margin="4,2" Visibility="Collapsed"/>
-                    <ListBox x:Name="GoalList" BorderThickness="0" DisplayMemberPath="Title"
-                             AutomationProperties.Name="长期目标" ScrollViewer.VerticalScrollBarVisibility="Auto"
-                             SelectionChanged="GoalList_SelectionChanged"/>
+                    <ListBox x:Name="GoalList" BorderThickness="0" Padding="0" DisplayMemberPath="Title"
+                             AutomationProperties.Name="长期目标" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto"
+                             VirtualizingPanel.ScrollUnit="Pixel"
+                             SelectionChanged="GoalList_SelectionChanged">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="Height" Value="19"/>
+                                <Setter Property="VerticalContentAlignment" Value="Center"/>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                    </ListBox>
                 </Grid>
             </Border>
         </Grid>
