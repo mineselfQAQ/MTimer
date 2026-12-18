@@ -239,8 +239,10 @@ public partial class CompactTimerWindow : Window
     private void UpdateDisplay()
     {
         RefreshIdleSelection();
-        long seconds = GetTotalSeconds();
+        long seconds = GetTotalSeconds(CompactBusinessDay.Current());
         Counter.Text = FormatCounter(seconds);
+        Counter.ToolTip = $"当天投入 {FormatCounter(seconds)}\n" +
+            $"跨天累计 {FormatCounter(GetTotalSeconds())}";
         bool syncWarning = consecutiveSyncFailures >= SyncWarningThreshold;
         string? errorLabel = configurationError is not null ? "配置异常"
             : syncSaveFailed ? "本地保存失败"
@@ -278,7 +280,7 @@ public partial class CompactTimerWindow : Window
         new(entry.Id, resolvedTaskId ?? entry.TaskId, entry.Title, entry.StartedAt, entry.EndedAt,
             entry.DurationSeconds, entry.PlanDate);
 
-    private long GetTotalSeconds()
+    private long GetTotalSeconds(string? day = null)
     {
         string title = CurrentTaskName.Text.Trim();
         var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
@@ -298,13 +300,16 @@ public partial class CompactTimerWindow : Window
                 : taskId is not null ? entry.TaskId == taskId
                 : entry.TaskId is null && entryGoal is null && entry.Title == title;
             if (!matches) return;
-            if (!totals.TryGetValue(entry.Id, out long previous) || entry.DurationSeconds > previous)
-                totals[entry.Id] = entry.DurationSeconds;
+            long seconds = day is null ? entry.DurationSeconds
+                : CompactBusinessDay.SecondsOnDay(entry, day, TimeZoneInfo.Local);
+            if (!totals.TryGetValue(entry.Id, out long previous) || seconds > previous)
+                totals[entry.Id] = seconds;
         }
 
         foreach (var entry in state.RecordedEntries ?? []) Count(entry, null);
         foreach (var entry in state.Outbox) Count(ToRecorded(entry), entry.GoalId);
-        if (state.Active is { } active)
+        if (state.Active is { } active &&
+            (!active.IsCheckpoint || active.Seconds >= 60))
             foreach (var entry in CompactBusinessDay.CreateEntries(active, state.DeviceId))
                 Count(ToRecorded(entry), entry.GoalId);
         return totals.Values.Sum();
@@ -377,7 +382,13 @@ public partial class CompactTimerWindow : Window
         UpdateDisplay();
     }
 
-    private CompactState QueueSession(ActiveSession session) => AddToQueue(state, session) with { Active = null };
+    private CompactState QueueSession(ActiveSession session)
+    {
+        if (session.IsCheckpoint && session.Seconds < 60 && session.LastQueuedSeconds == 0)
+            return state with { Active = null };
+
+        return AddToQueue(state, session) with { Active = null };
+    }
 
     private static CompactState AddToQueue(CompactState current, ActiveSession session)
     {
@@ -748,7 +759,8 @@ public partial class CompactTimerWindow : Window
         window.SelectTask(oldTask);
         window.RefreshIdleSelection();
         window.UpdateDisplay();
-        if (window.selectedTask?.Id != newTask.Id || window.GetTotalSeconds() != 3720)
+        if (window.selectedTask?.Id != newTask.Id || window.GetTotalSeconds() != 3720 ||
+            window.GetTotalSeconds(today) != 120 || window.Counter.Text != "00:02")
             throw new InvalidDataException("凌晨切日应保留目标并累计历史时长。");
 
         window.MoveCurrentTask(-1);
@@ -764,18 +776,18 @@ public partial class CompactTimerWindow : Window
             throw new InvalidDataException("独立任务跨日应保留原任务和累计时长。");
         window.SelectTask(newTask);
 
-        var boundary = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+        var (boundary, _) = CompactBusinessDay.Range(today, TimeZoneInfo.Local);
         window.state = window.state with
         {
             Active = new("crossing", oldTask.Id, goal.Title, boundary.AddSeconds(-30),
-                boundary.AddSeconds(30), 60, goal.Id, TimeZoneInfo.Utc.Id, true)
+                boundary.AddSeconds(30), 60, goal.Id, TimeZoneInfo.Local.Id, true)
         };
         var pieces = CompactBusinessDay.CreateEntries(window.state.Active!, "fixture").ToArray();
         window.UpdateDisplay();
-        if (pieces.Length != 2 || pieces[0].PlanDate != "2026-12-17" || pieces[1].PlanDate != "2026-12-18" ||
+        if (pieces.Length != 2 || pieces[0].PlanDate != yesterday || pieces[1].PlanDate != today ||
             pieces.Any(piece => piece.DurationSeconds != 30) || window.GetTotalSeconds() != 3780 ||
-            window.Counter.Text != "01:03")
-            throw new InvalidDataException("跨四点分段应保留连续累计。");
+            window.GetTotalSeconds(today) != 150 || window.Counter.Text != "00:02")
+            throw new InvalidDataException("跨四点分段应按当天显示并保留跨天累计。");
         window.SaveVerificationPng(Path.ChangeExtension(output, ".continuous.png"));
         window.state = window.state with { Active = null };
         window.Close();
@@ -877,10 +889,27 @@ public partial class CompactTimerWindow : Window
             pieces[0].DurationSeconds != 30 || pieces[1].DurationSeconds != 31)
             throw new InvalidDataException("活动检查点跨凌晨四点应生成两个独立业务日的稳定 ID。");
 
-        reopened.state = reopened.state with { Active = session with { Id = "stop" } };
-        reopened.StopSession(TimeSpan.FromSeconds(25));
-        if (fixture.Load().Outbox.Single() is not { DurationSeconds: 25, IsCheckpoint: true })
-            throw new InvalidDataException("手动停止应把不足一分钟的尾数入队。");
+        reopened.state = reopened.state with { Active = session with { Id = "short" } };
+        reopened.Checkpoint(TimeSpan.FromSeconds(59));
+        if (reopened.GetTotalSeconds(day) != 565 || fixture.Load().Outbox.Count != 0)
+            throw new InvalidDataException("不足一分钟的会话不应显示或入队。");
+        reopened.StopSession(TimeSpan.FromSeconds(59));
+        if (fixture.Load().Active is not null || fixture.Load().Outbox.Count != 0)
+            throw new InvalidDataException("不足一分钟停止时应丢弃会话。");
+
+        reopened.state = reopened.state with { Active = session with { Id = "minute" } };
+        reopened.StopSession(TimeSpan.FromSeconds(60));
+        if (fixture.Load().Outbox.Single() is not { DurationSeconds: 60, IsCheckpoint: true })
+            throw new InvalidDataException("满一分钟停止时应保存计时。");
+
+        var recoveryStore = new CompactTimerStore(Path.Combine(store.DirectoryPath, "short-recovery"));
+        string recoveryPlatform = recoveryStore.LoadPlatformUrl();
+        recoveryStore.Save(new(recoveryPlatform, "daily-device", [task], [],
+            session with { Seconds = 59, Checkpoint = start.AddSeconds(59) }));
+        var shortRecovery = new CompactTimerWindow(recoveryStore.DirectoryPath);
+        if (recoveryStore.Load() is not { Active: null, Outbox.Count: 0 })
+            throw new InvalidDataException("异常恢复不足一分钟的会话时不应生成记录。");
+        shortRecovery.Close();
     }
 
     private async Task VerifySyncAsync(string output)
