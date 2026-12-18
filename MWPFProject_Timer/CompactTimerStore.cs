@@ -95,15 +95,10 @@ internal sealed class CompactPlatformClient : IDisposable
         await http.GetFromJsonAsync<CompactPlanning>("api/planning")
         ?? throw new InvalidDataException("中台未返回规划数据。");
 
-    internal async Task<CompactRecordedEntry[]> ReadTimeEntriesAsync(string day)
+    internal async Task<CompactRecordedEntry[]> ReadTimeEntriesAsync()
     {
-        var (from, until) = CompactBusinessDay.Range(day, TimeZoneInfo.Local);
-        string path = $"api/planning/time-entries?day={day}&from={Uri.EscapeDataString(from.ToString("O"))}&until={Uri.EscapeDataString(until.ToString("O"))}";
-        var entries = await http.GetFromJsonAsync<CompactRecordedEntry[]>(path)
+        return await http.GetFromJsonAsync<CompactRecordedEntry[]>("api/planning/time-entries")
             ?? throw new InvalidDataException("中台未返回计时明细。");
-        return entries.Where(entry => entry.WorkDate is { } workDate
-            ? workDate == day
-            : entry.StartedAt < until && entry.EndedAt >= from).ToArray();
     }
 
     internal async Task<CompactGoalTimeResult> UploadAsync(CompactEntry entry)

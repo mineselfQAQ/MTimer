@@ -36,7 +36,6 @@ public partial class CompactTimerWindow : Window
     private bool closed;
     private int ticks;
     private ActiveSession? recoveredSelection;
-    private string? refreshedTimeDay;
     private DateTimeOffset nextTimeRefresh;
 
     public CompactTimerWindow() : this(CompactTimerDiagnostics.DefaultDataDirectory) { }
@@ -146,9 +145,21 @@ public partial class CompactTimerWindow : Window
         var today = CompactBusinessDay.Current();
         if (displayedDay != today)
         {
+            var previousGoal = selectedGoal ?? (selectedTask?.GoalId is { } goalId
+                ? (state.Goals ?? []).FirstOrDefault(goal => goal.Id == goalId) : null);
             displayedDay = today;
             GoalPickerToggle.IsChecked = false;
-            SelectTask(null);
+            if (previousGoal is not null)
+            {
+                var todayTask = AvailableTasks().FirstOrDefault(task => task.GoalId == previousGoal.Id);
+                SelectTask(todayTask, todayTask is null ? previousGoal : null);
+            }
+            else if (selectedTask is null)
+            {
+                string title = CurrentTaskName.Text;
+                SelectTask(null);
+                if (!string.IsNullOrWhiteSpace(title)) CurrentTaskName.Text = title;
+            }
             return;
         }
         if (recoveredSelection is { } recovered && CurrentTaskName.Text == recovered.Title)
@@ -159,7 +170,10 @@ public partial class CompactTimerWindow : Window
         }
         if (selectedTask is { } previous)
         {
-            selectedTask = AvailableTasks().FirstOrDefault(task => task.Id == previous.Id);
+            selectedTask = AvailableTasks().FirstOrDefault(task => task.Id == previous.Id)
+                ?? (previous.PlanDate != displayedDay
+                    ? state.Tasks.FirstOrDefault(task => task.Id == previous.Id && task.Status != "cancelled")
+                    : null);
             if (CurrentTaskName.Text.Trim() == previous.Title)
                 CurrentTaskName.Text = selectedTask?.Title ?? FreeStudyTitle;
         }
@@ -225,7 +239,7 @@ public partial class CompactTimerWindow : Window
     private void UpdateDisplay()
     {
         RefreshIdleSelection();
-        long seconds = GetDailySeconds(CompactBusinessDay.Current());
+        long seconds = GetTotalSeconds();
         Counter.Text = FormatCounter(seconds);
         bool syncWarning = consecutiveSyncFailures >= SyncWarningThreshold;
         string? errorLabel = configurationError is not null ? "配置异常"
@@ -264,44 +278,35 @@ public partial class CompactTimerWindow : Window
         new(entry.Id, resolvedTaskId ?? entry.TaskId, entry.Title, entry.StartedAt, entry.EndedAt,
             entry.DurationSeconds, entry.PlanDate);
 
-    private long GetDailySeconds(string day)
+    private long GetTotalSeconds()
     {
         string title = CurrentTaskName.Text.Trim();
         var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
-        string? taskId = state.Active?.TaskId ?? (selectedTask?.Title == title ? selectedTask.Id : restored?.TaskId);
-        string? goalId = state.Active?.GoalId ?? (selectedTask?.Title == title ? selectedTask.GoalId : null)
-            ?? (selectedGoal?.Title == title ? selectedGoal.Id : restored?.GoalId);
-
-        if (goalId is not null && (state.Active is not null || taskId is null))
-        {
-            taskId = state.Tasks.Where(task => task.PlanDate == day && task.GoalId == goalId && task.Status != "cancelled")
-                .OrderBy(task => task.Id != taskId).ThenBy(task => task.Priority).ThenBy(task => task.Id, StringComparer.Ordinal)
-                .FirstOrDefault()?.Id ?? taskId;
-        }
-
+        var task = selectedTask?.Title == title ? selectedTask : null;
+        string? taskId = state.Active?.TaskId ?? task?.Id ?? restored?.TaskId;
+        string? goalId = state.Active?.GoalId ?? task?.GoalId
+            ?? (selectedGoal?.Title == title ? selectedGoal.Id : null) ?? restored?.GoalId;
+        var tasks = state.Tasks.ToDictionary(item => item.Id, StringComparer.Ordinal);
         var totals = new Dictionary<string, long>(StringComparer.Ordinal);
-        var recorded = (state.RecordedEntries ?? []).ToDictionary(entry => entry.Id, StringComparer.Ordinal);
         void Count(CompactRecordedEntry entry, string? localGoal)
         {
-            bool matches = taskId is not null && entry.TaskId == taskId
-                || goalId is not null && localGoal == goalId && (entry.TaskId is null || taskId is null)
-                || taskId is null && goalId is null && entry.TaskId is null && localGoal is null && entry.Title == title;
+            string? entryGoal = localGoal;
+            if (entryGoal is null && entry.TaskId is { } id && tasks.TryGetValue(id, out var linkedTask))
+                entryGoal = linkedTask.GoalId;
+
+            bool matches = goalId is not null ? entryGoal == goalId
+                : taskId is not null ? entry.TaskId == taskId
+                : entry.TaskId is null && entryGoal is null && entry.Title == title;
             if (!matches) return;
-            long seconds = CompactBusinessDay.SecondsOnDay(entry, day, TimeZoneInfo.Local);
-            if (!totals.TryGetValue(entry.Id, out long previous) || seconds > previous)
-                totals[entry.Id] = seconds;
+            if (!totals.TryGetValue(entry.Id, out long previous) || entry.DurationSeconds > previous)
+                totals[entry.Id] = entry.DurationSeconds;
         }
 
-        foreach (var entry in recorded.Values) Count(entry, null);
-        void CountLocal(CompactEntry entry)
-        {
-            var local = ToRecorded(entry);
-            if (recorded.TryGetValue(entry.Id, out var saved)) local = local with { TaskId = saved.TaskId };
-            Count(local, entry.GoalId);
-        }
-        foreach (var entry in state.Outbox) CountLocal(entry);
+        foreach (var entry in state.RecordedEntries ?? []) Count(entry, null);
+        foreach (var entry in state.Outbox) Count(ToRecorded(entry), entry.GoalId);
         if (state.Active is { } active)
-            foreach (var entry in CompactBusinessDay.CreateEntries(active, state.DeviceId)) CountLocal(entry);
+            foreach (var entry in CompactBusinessDay.CreateEntries(active, state.DeviceId))
+                Count(ToRecorded(entry), entry.GoalId);
         return totals.Values.Sum();
     }
 
@@ -480,17 +485,15 @@ public partial class CompactTimerWindow : Window
                 UpdateDisplay();
             }
 
-            string day = CompactBusinessDay.Current();
-            if (refreshedTimeDay != day || DateTimeOffset.UtcNow >= nextTimeRefresh)
+            if (DateTimeOffset.UtcNow >= nextTimeRefresh)
             {
-                stage = "读取当天计时";
-                var entries = await client.ReadTimeEntriesAsync(day);
+                stage = "读取计时历史";
+                var entries = await client.ReadTimeEntriesAsync();
                 if (closed) return;
-                stage = "保存当天计时缓存";
+                stage = "保存计时历史缓存";
                 var withEntries = state with { RecordedEntries = entries };
                 store.Save(withEntries);
                 state = withEntries;
-                refreshedTimeDay = day;
                 nextTimeRefresh = DateTimeOffset.UtcNow.AddMinutes(1);
             }
             if (rejected)
@@ -515,7 +518,7 @@ public partial class CompactTimerWindow : Window
             InvalidOperationException or KeyNotFoundException)
         {
             if (closed) return;
-            bool saveFailed = stage is "保存规划缓存" or "保存上传结果" or "保存当天计时缓存";
+            bool saveFailed = stage is "保存规划缓存" or "保存上传结果" or "保存计时历史缓存";
             string detail = saveFailed ? $"{stage}失败。" : $"{stage}失败，将自动重试。";
             RecordSyncFailure(stage, detail, ex, duration.ElapsedMilliseconds, saveFailed);
         }
@@ -714,9 +717,68 @@ public partial class CompactTimerWindow : Window
         UpdateDisplay();
         SaveVerificationPng(Path.ChangeExtension(output, ".elapsed.png"));
 
+        VerifyContinuousTotals(output);
         await VerifyDailyRecoveryAsync(output);
         await VerifySyncAsync(output);
         VerifyDiagnosticRotation();
+    }
+
+    private void VerifyContinuousTotals(string output)
+    {
+        var fixture = new CompactTimerStore(Path.Combine(store.DirectoryPath, "continuous"));
+        var platform = fixture.LoadPlatformUrl();
+        string today = CompactBusinessDay.Current();
+        string yesterday = CompactBusinessDay.Format(DateOnly.ParseExact(today, "yyyy-MM-dd").AddDays(-1));
+        var goal = new CompactGoal("goal", "心核汇总", "active");
+        var oldTask = new CompactTask("old", goal.Title, "completed", PlanDate: yesterday, GoalId: goal.Id);
+        var newTask = new CompactTask("new", goal.Title, "active", PlanDate: today, GoalId: goal.Id);
+        var independent = new CompactTask("independent", "独立任务", "active", PlanDate: yesterday);
+        var now = DateTimeOffset.UtcNow;
+        var pending = new CompactEntry("snapshot", newTask.Id, goal.Title, "fixture", now.AddSeconds(-120), now,
+            120, goal.Id, today, true);
+        fixture.Save(new(platform, "fixture", [oldTask, newTask, independent], [pending], null, [goal],
+        [
+            new("old-entry", oldTask.Id, goal.Title, null, null, 3600, yesterday),
+            new("snapshot", newTask.Id, goal.Title, null, null, 60, today),
+            new("independent-entry", independent.Id, independent.Title, null, null, 90, yesterday)
+        ]));
+
+        var window = new CompactTimerWindow(fixture.DirectoryPath);
+        window.displayedDay = yesterday;
+        window.SelectTask(oldTask);
+        window.RefreshIdleSelection();
+        window.UpdateDisplay();
+        if (window.selectedTask?.Id != newTask.Id || window.GetTotalSeconds() != 3720)
+            throw new InvalidDataException("凌晨切日应保留目标并累计历史时长。");
+
+        window.MoveCurrentTask(-1);
+        window.MoveCurrentTask(1);
+        if (window.selectedTask?.Id != newTask.Id || window.GetTotalSeconds() != 3720)
+            throw new InvalidDataException("切回目标后应保留跨日累计并对检查点去重。");
+
+        window.displayedDay = yesterday;
+        window.SelectTask(independent);
+        window.RefreshIdleSelection();
+        window.UpdateDisplay();
+        if (window.selectedTask?.Id != independent.Id || window.GetTotalSeconds() != 90)
+            throw new InvalidDataException("独立任务跨日应保留原任务和累计时长。");
+        window.SelectTask(newTask);
+
+        var boundary = new DateTimeOffset(2026, 12, 18, 4, 0, 0, TimeSpan.Zero);
+        window.state = window.state with
+        {
+            Active = new("crossing", oldTask.Id, goal.Title, boundary.AddSeconds(-30),
+                boundary.AddSeconds(30), 60, goal.Id, TimeZoneInfo.Utc.Id, true)
+        };
+        var pieces = CompactBusinessDay.CreateEntries(window.state.Active!, "fixture").ToArray();
+        window.UpdateDisplay();
+        if (pieces.Length != 2 || pieces[0].PlanDate != "2026-12-17" || pieces[1].PlanDate != "2026-12-18" ||
+            pieces.Any(piece => piece.DurationSeconds != 30) || window.GetTotalSeconds() != 3780 ||
+            window.Counter.Text != "01:03")
+            throw new InvalidDataException("跨四点分段应保留连续累计。");
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".continuous.png"));
+        window.state = window.state with { Active = null };
+        window.Close();
     }
 
     private async Task VerifyDailyRecoveryAsync(string output)
@@ -794,7 +856,7 @@ public partial class CompactTimerWindow : Window
         offline = true;
         var reopened = new CompactTimerWindow(fixture.DirectoryPath, CreateClient);
         await reopened.SyncAsync();
-        if (reopened.selectedTask?.Id != task.Id || reopened.GetDailySeconds(day) != 565 ||
+        if (reopened.selectedTask?.Id != task.Id || reopened.GetTotalSeconds() != 565 ||
             reopened.Counter.Text != "00:09" || fixture.Load().Outbox.Single().DurationSeconds != 145 ||
             fixture.Load().Active is not null)
             throw new InvalidDataException("断网重开应恢复任务和最后检查点，合并同 ID 的中台快照。");
@@ -806,7 +868,7 @@ public partial class CompactTimerWindow : Window
         offline = false;
         await reopened.SyncAsync();
         if (uploads.Count != 2 || uploads[0].Id != uploads[1].Id || uploads[1].DurationSeconds != 145 ||
-            reopened.GetDailySeconds(day) != 565 || fixture.Load().Outbox.Count != 0)
+            reopened.GetTotalSeconds() != 565 || fixture.Load().Outbox.Count != 0)
             throw new InvalidDataException("恢复同步应以同一 ID 上传尾数且累计保持不变。");
 
         var crossing = session with { StartedAt = until.AddSeconds(-30), Checkpoint = until.AddSeconds(31), Seconds = 61 };
