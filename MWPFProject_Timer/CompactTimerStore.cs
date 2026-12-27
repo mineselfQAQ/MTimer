@@ -13,7 +13,7 @@ internal record CompactTask(string Id, string Title, string Status, long Version
     public Dictionary<string, JsonElement>? AdditionalFields { get; init; }
 }
 internal record PlatformConfiguration(string PlatformUrl);
-internal record CompactGoal(string Id, string Title, string Status);
+internal record CompactGoal(string Id, string Title, string Status, int? WorkdayLimit = null);
 internal record CompactPlanning(CompactTask[] Tasks, CompactGoal[]? Goals = null);
 internal record CompactEntry(string Id, string? TaskId, string Title, string DeviceId,
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds,
@@ -22,7 +22,8 @@ internal record ActiveSession(string Id, string? TaskId, string Title, DateTimeO
     DateTimeOffset Checkpoint, long Seconds, string? GoalId = null, string? TimeZoneId = null,
     bool IsCheckpoint = false, long LastQueuedSeconds = 0);
 internal record CompactRecordedEntry(string Id, string? TaskId, string Title,
-    DateTimeOffset? StartedAt, DateTimeOffset? EndedAt, long DurationSeconds, string? WorkDate = null);
+    DateTimeOffset? StartedAt, DateTimeOffset? EndedAt, long DurationSeconds,
+    string? WorkDate = null, string? GoalId = null);
 internal record CompactState(string PlatformUrl, string DeviceId, CompactTask[] Tasks,
     List<CompactEntry> Outbox, ActiveSession? Active, CompactGoal[]? Goals = null,
     CompactRecordedEntry[]? RecordedEntries = null);

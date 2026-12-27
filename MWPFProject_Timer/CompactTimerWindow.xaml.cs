@@ -16,6 +16,7 @@ namespace MWPFProject_Timer;
 public partial class CompactTimerWindow : Window
 {
     private const int SyncWarningThreshold = 3;
+    private const long WorkdayThresholdSeconds = 15 * 60;
     private readonly CompactTimerStore store;
     private readonly CompactTimerDiagnostics diagnostics;
     private readonly Func<string, CompactPlatformClient> createPlatformClient;
@@ -243,6 +244,7 @@ public partial class CompactTimerWindow : Window
         Counter.Text = FormatCounter(seconds);
         Counter.ToolTip = $"当天投入 {FormatCounter(seconds)}\n" +
             $"跨天累计 {FormatCounter(GetTotalSeconds())}";
+        UpdateGoalWorkdayBadge();
         bool syncWarning = consecutiveSyncFailures >= SyncWarningThreshold;
         string? errorLabel = configurationError is not null ? "配置异常"
             : syncSaveFailed ? "本地保存失败"
@@ -278,7 +280,66 @@ public partial class CompactTimerWindow : Window
 
     private static CompactRecordedEntry ToRecorded(CompactEntry entry, string? resolvedTaskId = null) =>
         new(entry.Id, resolvedTaskId ?? entry.TaskId, entry.Title, entry.StartedAt, entry.EndedAt,
-            entry.DurationSeconds, entry.PlanDate);
+            entry.DurationSeconds, entry.PlanDate, entry.GoalId);
+
+    private CompactGoal? CurrentBudgetGoal()
+    {
+        string title = CurrentTaskName.Text.Trim();
+        string? goalId = state.Active?.GoalId
+            ?? (selectedTask?.Title == title ? selectedTask.GoalId : null)
+            ?? (selectedGoal?.Title == title ? selectedGoal.Id : null)
+            ?? (recoveredSelection?.Title == title ? recoveredSelection.GoalId : null);
+        return goalId is null ? null : state.Goals?.FirstOrDefault(goal => goal.Id == goalId);
+    }
+
+    private void UpdateGoalWorkdayBadge()
+    {
+        if (CurrentBudgetGoal() is { WorkdayLimit: > 0 } goal)
+        {
+            int usedDays = GetGoalWorkdayCount(goal.Id);
+            GoalWorkdayText.Text = $"{usedDays}/{goal.WorkdayLimit}天";
+            GoalWorkdayBadge.ToolTip = $"投入工作日 {usedDays} / {goal.WorkdayLimit} 天";
+            GoalWorkdayBadge.Visibility = Visibility.Visible;
+            return;
+        }
+
+        GoalWorkdayBadge.Visibility = Visibility.Collapsed;
+        GoalWorkdayText.Text = string.Empty;
+        GoalWorkdayBadge.ToolTip = null;
+    }
+
+    private int GetGoalWorkdayCount(string goalId)
+    {
+        TimeZoneInfo zone = TimeZoneInfo.Local;
+        var tasks = state.Tasks.ToDictionary(item => item.Id, StringComparer.Ordinal);
+        var totals = new Dictionary<string, Dictionary<string, long>>(StringComparer.Ordinal);
+
+        void Count(CompactRecordedEntry entry, string? localGoalId)
+        {
+            string? entryGoalId = entry.GoalId ?? localGoalId;
+            if (entryGoalId is null && entry.TaskId is { } taskId && tasks.TryGetValue(taskId, out var linkedTask))
+                entryGoalId = linkedTask.GoalId;
+            if (entryGoalId != goalId) return;
+
+            foreach (string day in CompactBusinessDay.EnumerateBusinessDays(entry, zone))
+            {
+                long seconds = CompactBusinessDay.SecondsOnDay(entry, day, zone);
+                if (seconds <= 0) continue;
+                if (!totals.TryGetValue(day, out var byEntry))
+                    totals[day] = byEntry = new Dictionary<string, long>(StringComparer.Ordinal);
+                if (!byEntry.TryGetValue(entry.Id, out long previous) || seconds > previous)
+                    byEntry[entry.Id] = seconds;
+            }
+        }
+
+        foreach (var entry in state.RecordedEntries ?? []) Count(entry, null);
+        foreach (var entry in state.Outbox) Count(ToRecorded(entry), entry.GoalId);
+        if (state.Active is { } active && (!active.IsCheckpoint || active.Seconds >= 60))
+            foreach (var entry in CompactBusinessDay.CreateEntries(active, state.DeviceId))
+                Count(ToRecorded(entry), entry.GoalId);
+
+        return totals.Values.Count(byEntry => byEntry.Values.Sum() >= WorkdayThresholdSeconds);
+    }
 
     private long GetTotalSeconds(string? day = null)
     {
@@ -292,7 +353,7 @@ public partial class CompactTimerWindow : Window
         var totals = new Dictionary<string, long>(StringComparer.Ordinal);
         void Count(CompactRecordedEntry entry, string? localGoal)
         {
-            string? entryGoal = localGoal;
+            string? entryGoal = entry.GoalId ?? localGoal;
             if (entryGoal is null && entry.TaskId is { } id && tasks.TryGetValue(id, out var linkedTask))
                 entryGoal = linkedTask.GoalId;
 
@@ -642,21 +703,30 @@ public partial class CompactTimerWindow : Window
             throw new InvalidDataException("中台配置验证失败。");
         var platform = platformUrl;
         string today = displayedDay;
+        string yesterday = CompactBusinessDay.Format(
+            DateOnly.ParseExact(today, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture).AddDays(-1));
         state = state with
         {
             Tasks =
             [
                 new("history", "历史算法题", "active", PlanDate: "2000-01-01"),
+                new("historical-algorithm", "算法题", "completed", PlanDate: "2000-01-01", GoalId: "algorithm"),
                 new("cancelled", "已取消任务", "cancelled", PlanDate: today),
                 new("fixture", "阅读技术文档", "active", PlanDate: today)
             ],
             Goals =
             [
-                new("algorithm", "算法题", "active"),
+                new("algorithm", "算法题", "active", WorkdayLimit: 7),
                 new("reading", "阅读", "pending"),
                 new("heart", "心核汇总", "active"),
                 new("framework", "MFramework搭建", "active"),
                 new("finished", "已完成目标", "completed")
+            ],
+            RecordedEntries =
+            [
+                new("algorithm-day-1", null, "算法题", null, null, 15 * 60, yesterday, "algorithm"),
+                new("algorithm-day-2-a", "historical-algorithm", "算法题", null, null, 10 * 60, today),
+                new("algorithm-day-2-b", null, "算法题", null, null, 5 * 60, today, "algorithm")
             ]
         };
         if (CurrentTaskName.Text != FreeStudyTitle || AvailableTasks().Length != 1)
@@ -679,6 +749,10 @@ public partial class CompactTimerWindow : Window
         GoalList.SelectedItem = GoalList.Items.Cast<CompactGoal>().Single(goal => goal.Id == "algorithm");
         if (selectedGoal?.Id != "algorithm" || state.Outbox.Count != 0 || AvailableTasks().Length != 1)
             throw new InvalidDataException("选择算法题时应切换目标，且不应创建任务或计时。");
+        if (GoalWorkdayBadge.Visibility != Visibility.Visible || GoalWorkdayText.Text != "2/7天" ||
+            Counter.Text != "00:15" || CurrentTaskState.Text != "已进行15分钟")
+            throw new InvalidDataException("目标投入工作日应按业务日期自动累计，并同时汇总当天 15 分钟计时。");
+        SaveVerificationPng(Path.ChangeExtension(output, ".workdays.png"));
 
         var start = new DateTimeOffset(2026, 12, 17, 3, 59, 50, TimeSpan.Zero);
         var session = new ActiveSession("recovery-fixture", "earlier-task", "算法题", start,

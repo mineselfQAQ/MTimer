@@ -29,6 +29,23 @@ internal static class CompactBusinessDay
         return AllocatedThrough(until) - AllocatedThrough(from);
     }
 
+    internal static IEnumerable<string> EnumerateBusinessDays(CompactRecordedEntry entry, TimeZoneInfo zone)
+    {
+        if (entry.WorkDate is { } workDate)
+        {
+            yield return workDate;
+            yield break;
+        }
+
+        if (entry.StartedAt is not { } start || entry.EndedAt is not { } end || end < start)
+            yield break;
+
+        DateOnly first = Of(start, zone);
+        DateOnly last = Of(end, zone);
+        for (DateOnly day = first; day <= last; day = day.AddDays(1))
+            yield return Format(day);
+    }
+
     private static DateOnly Of(DateTimeOffset instant, TimeZoneInfo zone)
     {
         var date = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant, zone).DateTime);
