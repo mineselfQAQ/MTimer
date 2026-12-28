@@ -7,13 +7,20 @@ using System.Text.Json.Serialization;
 namespace MWPFProject_Timer;
 
 internal record CompactTask(string Id, string Title, string Status, long Version = 0, int Progress = 0,
-    string? PlanDate = null, string? GoalId = null, int Priority = 3)
+    string? PlanDate = null, string? GoalId = null, int Priority = 3,
+    CompactPlannedProblem[]? PlannedProblems = null,
+    CompactAlgorithmAttempt[]? AlgorithmAttempts = null)
 {
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalFields { get; init; }
 }
+internal record CompactPlannedProblem(int Number, string Title, string Category);
+internal record CompactAlgorithmAttempt(Guid AttemptId, int Number, string Outcome);
+internal record CompactPendingAlgorithmAttempt(string PlatformUrl, string TaskId,
+    CompactAlgorithmAttemptRequest Request);
 internal record PlatformConfiguration(string PlatformUrl);
-internal record CompactGoal(string Id, string Title, string Status, int? WorkdayLimit = null);
+internal record CompactGoal(string Id, string Title, string Status, int? WorkdayLimit = null,
+    string? ProgressMode = null);
 internal record CompactPlanning(CompactTask[] Tasks, CompactGoal[]? Goals = null);
 internal record CompactEntry(string Id, string? TaskId, string Title, string DeviceId,
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds,
@@ -26,10 +33,11 @@ internal record CompactRecordedEntry(string Id, string? TaskId, string Title,
     string? WorkDate = null, string? GoalId = null);
 internal record CompactState(string PlatformUrl, string DeviceId, CompactTask[] Tasks,
     List<CompactEntry> Outbox, ActiveSession? Active, CompactGoal[]? Goals = null,
-    CompactRecordedEntry[]? RecordedEntries = null);
+    CompactRecordedEntry[]? RecordedEntries = null, CompactPendingAlgorithmAttempt[]? PendingAlgorithmAttempts = null);
 internal record CompactGoalTimeRequest(string GoalId, string PlanDate, CompactEntry Entry);
 internal record CompactCheckpointRequest(string WorkDate, CompactEntry Entry);
 internal record CompactGoalTimeResult(CompactTask? Task, CompactRecordedEntry? Entry = null);
+internal record CompactAlgorithmAttemptRequest(Guid AttemptId, int Number, string Outcome);
 
 internal sealed class CompactTimerStore
 {
@@ -124,6 +132,10 @@ internal sealed class CompactPlatformClient : IDisposable
     internal async Task<CompactTask> CompleteAsync(CompactTask task)
         => await PostAsync<CompactTask, CompactTask>("api/planning/tasks",
             task with { Status = "completed", Progress = 100 });
+
+    internal Task<CompactTask> RecordAlgorithmAttemptAsync(string taskId, CompactAlgorithmAttemptRequest attempt)
+        => PostAsync<CompactAlgorithmAttemptRequest, CompactTask>(
+            $"api/planning/tasks/{Uri.EscapeDataString(taskId)}/algorithm-attempts", attempt);
 
     private async Task<TResponse> PostAsync<TBody, TResponse>(string path, TBody body)
     {

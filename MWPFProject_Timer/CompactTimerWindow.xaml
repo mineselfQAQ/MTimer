@@ -40,6 +40,9 @@
                 <Path Width="11" Height="8" Stretch="Uniform" Stroke="#1B1E22" StrokeThickness="1.8"
                       Data="M 1 1 L 5.5 6 L 10 1"/>
             </Button>
+            <Button x:Name="AlgorithmProblemCycleButton" Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2"
+                    Margin="60,1,52,1" Padding="5,0" HorizontalAlignment="Left"
+                    Click="AlgorithmProblemCycleButton_Click" Visibility="Collapsed"/>
             <Grid Grid.Row="1" Grid.Column="1" Margin="0,3,3,16">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="18"/>
@@ -51,10 +54,11 @@
                 </Grid.ColumnDefinitions>
                 <TextBlock Text="当前任务:" Foreground="#1B1E22"
                            FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                <Border x:Name="GoalWorkdayBadge" Grid.Column="1" Padding="6,1"
+                <Border x:Name="GoalWorkdayBadge" Grid.Column="1" Padding="4,1"
                         Background="#EDF3F7" CornerRadius="8" Visibility="Collapsed"
                         VerticalAlignment="Center">
-                    <TextBlock x:Name="GoalWorkdayText" FontSize="10" FontWeight="SemiBold"
+                    <TextBlock x:Name="GoalWorkdayText" MaxWidth="70" TextTrimming="CharacterEllipsis"
+                               FontSize="10" FontWeight="SemiBold"
                                Foreground="#315166"/>
                 </Border>
                 <TextBox x:Name="CurrentTaskName" Grid.Row="1" Grid.ColumnSpan="2"
@@ -81,14 +85,30 @@
                 <Button x:Name="StartButton" Style="{StaticResource MiniButton}" Click="Start_Click" ToolTip="开始">
                     <Path Width="10" Height="12" Stretch="Uniform" Fill="#1B1E22" Data="M 1 1 L 10 6 L 1 11 Z"/>
                 </Button>
-                <Button x:Name="StopButton" Style="{StaticResource MiniButton}" Click="Stop_Click" ToolTip="停止">
+                <Button x:Name="StopButton" Style="{StaticResource MiniButton}" Margin="1,0" Click="Stop_Click" ToolTip="停止">
                     <Rectangle Width="10" Height="10" Fill="#1B1E22"/>
                 </Button>
-                <Button x:Name="CompleteTaskBtn" Style="{StaticResource MiniButton}" Click="CompleteTaskBtn_Click" ToolTip="完成任务">
+                <StackPanel x:Name="AlgorithmResultButtons" Orientation="Horizontal" Visibility="Collapsed">
+                    <Button x:Name="AlgorithmCorrectButton" Width="32" Height="22" Margin="1,0" Padding="1,0"
+                            FontSize="9" FontWeight="SemiBold" Content="正确" Tag="correct"
+                            Background="#E4F5EC" Foreground="#116044"
+                            Click="RecordAlgorithmResult_Click" ToolTip="正确"/>
+                    <Button x:Name="AlgorithmNeedsReviewButton" Width="46" Height="22" Margin="1,0" Padding="1,0"
+                            FontSize="9" FontWeight="SemiBold" Content="非最优解" Tag="needsReview"
+                            Background="#FFF0D4" Foreground="#854B08"
+                            Click="RecordAlgorithmResult_Click" ToolTip="非最优解"/>
+                    <Button x:Name="AlgorithmIncorrectButton" Width="32" Height="22" Margin="1,0" Padding="1,0"
+                            FontSize="9" FontWeight="SemiBold" Content="错误" Tag="incorrect"
+                            Background="#FCE8EB" Foreground="#A32634"
+                            Click="RecordAlgorithmResult_Click" ToolTip="错误"/>
+                </StackPanel>
+                <Button x:Name="CompleteTaskBtn" Style="{StaticResource MiniButton}" Margin="1,0"
+                        Click="CompleteTaskBtn_Click" ToolTip="完成任务">
                     <Path Width="11" Height="8" Stretch="Uniform" Stroke="#1B1E22" StrokeThickness="1.8"
                           Data="M 1 4.5 L 4 7.5 L 10 1.5"/>
                 </Button>
-                <Button Width="30" Style="{StaticResource MiniButton}" Click="OpenPlanning_Click" ToolTip="规划网页">
+                <Button Width="30" Style="{StaticResource MiniButton}" Margin="1,0"
+                        Click="OpenPlanning_Click" ToolTip="规划网页">
                     <Grid Width="13" Height="13">
                         <Ellipse Stroke="#1B1E22" StrokeThickness="1.2"/>
                         <Ellipse Width="6" Stroke="#1B1E22" StrokeThickness="1.2"/>
@@ -120,6 +140,8 @@
         <Border.ContextMenu>
             <ContextMenu>
                 <MenuItem Header="立即同步" Click="Sync_Click"/>
+                <MenuItem x:Name="CompleteAlgorithmTaskMenuItem" Header="完成当天算法任务"
+                          Click="CompleteTaskBtn_Click" Visibility="Collapsed"/>
                 <MenuItem Header="关闭" Click="Close_Click"/>
             </ContextMenu>
         </Border.ContextMenu>
