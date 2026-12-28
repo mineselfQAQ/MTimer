@@ -27,6 +27,7 @@ public partial class CompactTimerWindow : Window
     private int? selectedAlgorithmProblemNumber;
     private const string FreeStudyTitle = "自由学习";
     private string displayedDay = CompactBusinessDay.Current();
+    private string? algorithmCarryoverCheckedDate;
     private string? platformUrl;
     private string? configurationError;
     private string? statusMessage;
@@ -666,7 +667,18 @@ public partial class CompactTimerWindow : Window
         try
         {
             using var client = createPlatformClient(platformUrl);
-            var planning = await client.ReadPlanningAsync();
+            string businessDate = CompactBusinessDay.Current();
+            CompactPlanning planning;
+            if (algorithmCarryoverCheckedDate != businessDate)
+            {
+                stage = "补齐未作答算法题";
+                planning = await client.EnsureAlgorithmCarryoverAsync();
+                algorithmCarryoverCheckedDate = businessDate;
+            }
+            else
+            {
+                planning = await client.ReadPlanningAsync();
+            }
             if (closed) return;
             stage = "保存规划缓存";
             var refreshed = state with { Tasks = planning.Tasks, Goals = planning.Goals ?? [] };
@@ -963,6 +975,27 @@ public partial class CompactTimerWindow : Window
             throw new InvalidDataException("循环到最后一道题后应回到第一题。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         SaveVerificationPng(Path.ChangeExtension(output, ".algorithm.png"));
+        var carryoverTask = algorithmTask with
+        {
+            Id = "carryover-algorithm",
+            PlannedProblems =
+            [
+                new(49, "字母异位词分组", "哈希表"),
+                new(242, "有效的字母异位词", "哈希表"),
+                new(70, "爬楼梯", "DP")
+            ]
+        };
+        state = state with { Tasks = [.. ordinaryTasks, carryoverTask] };
+        SelectTask(carryoverTask);
+        UpdateDisplay();
+        if (AlgorithmProblemCycleButton.Content as string != "#49 · 1/3")
+            throw new InvalidDataException("补齐题应在当天新题之前显示。");
+        AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (AlgorithmProblemCycleButton.Content as string != "#242 · 2/3")
+            throw new InvalidDataException("补齐题之后应继续显示当天原排题目。");
+        AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-carryover.png"));
         var singleProblemTask = algorithmTask with
         {
             Id = "single-problem-algorithm",
@@ -1004,6 +1037,7 @@ public partial class CompactTimerWindow : Window
 
         VerifyContinuousTotals(output);
         await VerifyAlgorithmAttemptAsync(output);
+        await VerifyAlgorithmCarryoverSyncAsync();
         await VerifyDailyRecoveryAsync(output);
         await VerifySyncAsync(output);
         VerifyDiagnosticRotation();
@@ -1143,6 +1177,42 @@ public partial class CompactTimerWindow : Window
         window.Close();
     }
 
+    private async Task VerifyAlgorithmCarryoverSyncAsync()
+    {
+        string directory = Path.Combine(store.DirectoryPath, "algorithm-carryover-sync");
+        var fixture = new CompactTimerStore(directory);
+        string today = CompactBusinessDay.Current();
+        var problem = new CompactPlannedProblem(49, "字母异位词分组", "哈希表");
+        var goal = new CompactGoal("carryover-goal", "算法题", "active", ProgressMode: "Algorithm");
+        var task = new CompactTask("carryover-task", goal.Title, "pending", PlanDate: today,
+            GoalId: goal.Id, PlannedProblems: [problem]);
+        var planning = new CompactPlanning([task], [goal]);
+        var routes = new List<(string Route, HttpMethod Method)>();
+        var window = new CompactTimerWindow(directory, url => new CompactPlatformClient(url,
+            new VerificationHttpHandler((request, _) =>
+            {
+                string route = request.RequestUri!.AbsolutePath.Split("/api/")[^1];
+                routes.Add((route, request.Method));
+                if (route == "session")
+                    return Task.FromResult(JsonResponse(HttpStatusCode.OK, """{"csrfToken":"fixture"}"""));
+                if (route is "planning/algorithm-carryover" or "planning")
+                    return Task.FromResult(JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(planning,
+                        new JsonSerializerOptions(JsonSerializerDefaults.Web))));
+                if (route == "planning/time-entries")
+                    return Task.FromResult(JsonResponse(HttpStatusCode.OK, "[]"));
+                throw new InvalidOperationException($"未预期的补题同步请求 {route}");
+            })));
+
+        await window.SyncAsync();
+        await window.SyncAsync();
+        if (!routes.Contains(("planning/algorithm-carryover", HttpMethod.Post)) ||
+            routes.Count(item => item.Route == "planning/algorithm-carryover") != 1 ||
+            routes.Count(item => item.Route == "planning" && item.Method == HttpMethod.Get) != 1 ||
+            window.AvailableTasks().Single().PlannedProblems?.Single().Number != 49)
+            throw new InvalidDataException("MTimer 每个业务日应只执行一次补题同步，随后读取当天题单。");
+        window.Close();
+    }
+
     private async Task VerifyDailyRecoveryAsync(string output)
     {
         var fixture = new CompactTimerStore(Path.Combine(store.DirectoryPath, "daily-recovery"));
@@ -1189,6 +1259,7 @@ public partial class CompactTimerWindow : Window
             }));
 
         var window = new CompactTimerWindow(fixture.DirectoryPath, CreateClient);
+        window.algorithmCarryoverCheckedDate = CompactBusinessDay.Current();
         await window.SyncAsync();
         window.SelectTask(task);
         window.UpdateDisplay();
@@ -1217,6 +1288,7 @@ public partial class CompactTimerWindow : Window
         window.Close();
         offline = true;
         var reopened = new CompactTimerWindow(fixture.DirectoryPath, CreateClient);
+        reopened.algorithmCarryoverCheckedDate = CompactBusinessDay.Current();
         await reopened.SyncAsync();
         if (reopened.selectedTask?.Id != task.Id || reopened.GetTotalSeconds() != 565 ||
             reopened.Counter.Text != "00:09" || fixture.Load().Outbox.Single().DurationSeconds != 145 ||
@@ -1301,6 +1373,7 @@ public partial class CompactTimerWindow : Window
                         throw new InvalidOperationException($"未预期的验证请求 {route}");
                 }
             })));
+        window.algorithmCarryoverCheckedDate = CompactBusinessDay.Current();
 
         responses.Enqueue(HttpStatusCode.RequestTimeout);
         responses.Enqueue(HttpStatusCode.ServiceUnavailable);

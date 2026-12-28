@@ -104,6 +104,9 @@ internal sealed class CompactPlatformClient : IDisposable
         await http.GetFromJsonAsync<CompactPlanning>("api/planning")
         ?? throw new InvalidDataException("中台未返回规划数据。");
 
+    internal Task<CompactPlanning> EnsureAlgorithmCarryoverAsync() =>
+        PostAsync<object, CompactPlanning>("api/planning/algorithm-carryover", new { });
+
     internal async Task<CompactRecordedEntry[]> ReadTimeEntriesAsync()
     {
         return await http.GetFromJsonAsync<CompactRecordedEntry[]>("api/planning/time-entries")
