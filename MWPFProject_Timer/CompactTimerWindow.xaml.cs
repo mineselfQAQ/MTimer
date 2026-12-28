@@ -245,10 +245,10 @@ public partial class CompactTimerWindow : Window
         bool isAlgorithmTask = task is not null;
         bool hasProblems = problems.Length > 0;
         AlgorithmProblemCycleButton.Visibility = isAlgorithmTask ? Visibility.Visible : Visibility.Collapsed;
-        AlgorithmProblemCycleButton.IsEnabled = hasProblems && problems.Length > 1;
+        AlgorithmProblemCycleButton.IsEnabled = hasProblems;
         AlgorithmProblemCycleButton.Content = !hasProblems ? "未安排题目"
             : $"#{selectedAlgorithmProblemNumber} · {Array.FindIndex(problems,
-                problem => problem.Number == selectedAlgorithmProblemNumber) + 1}/{problems.Length} ↻";
+                problem => problem.Number == selectedAlgorithmProblemNumber) + 1}/{problems.Length}";
         AlgorithmProblemCycleButton.ToolTip = hasProblems
             ? "点击切换当前题目\n" + string.Join("\n", problems.Select(problem =>
                 $"#{problem.Number} {problem.Title}"))
@@ -439,16 +439,11 @@ public partial class CompactTimerWindow : Window
 
     private void UpdateGoalWorkdayBadge()
     {
-        string? taskId = state.Active?.TaskId ?? selectedTask?.Id;
-        var task = taskId is null ? null : state.Tasks.FirstOrDefault(item => item.Id == taskId);
-        if (task is { PlannedProblems: { Length: > 0 } problems } &&
-            task.PlanDate == displayedDay && CurrentTaskName.Text.Trim() == task.Title)
+        if (AlgorithmProblemCycleButton.Visibility == Visibility.Visible)
         {
-            string preview = string.Join("/", problems.Take(2).Select(problem => $"#{problem.Number}"));
-            GoalWorkdayText.Text = problems.Length > 2 ? $"{preview} +{problems.Length - 2}" : preview;
-            GoalWorkdayBadge.ToolTip = string.Join("\n",
-                problems.Select(problem => $"#{problem.Number} {problem.Title}"));
-            GoalWorkdayBadge.Visibility = Visibility.Visible;
+            GoalWorkdayBadge.Visibility = Visibility.Collapsed;
+            GoalWorkdayText.Text = string.Empty;
+            GoalWorkdayBadge.ToolTip = null;
             return;
         }
 
@@ -952,20 +947,37 @@ public partial class CompactTimerWindow : Window
         state = state with { Tasks = [.. ordinaryTasks, algorithmTask] };
         SelectTask(algorithmTask);
         UpdateDisplay();
-        if (CurrentTaskName.Text != "算法题" || AlgorithmProblemCycleButton.Content as string != "#242 · 1/3 ↻" ||
+        if (CurrentTaskName.Text != "算法题" || AlgorithmProblemCycleButton.Content as string != "#242 · 1/3" ||
+            AlgorithmProblemCycleButton.Visibility != Visibility.Visible ||
+            GoalWorkdayBadge.Visibility != Visibility.Collapsed ||
             AlgorithmProblemCycleButton.ToolTip as string !=
                 "点击切换当前题目\n#242 有效的字母异位词\n#49 字母异位词分组\n#70 爬楼梯" ||
             AlgorithmResultButtons.Visibility != Visibility.Visible || CompleteTaskBtn.Visibility != Visibility.Collapsed)
             throw new InvalidDataException("算法任务应显示可循环题号和三种作答结果按钮。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        if (AlgorithmProblemCycleButton.Content as string != "#49 · 2/3 ↻")
+        if (AlgorithmProblemCycleButton.Content as string != "#49 · 2/3")
             throw new InvalidDataException("点击题号后应切换到当日下一题。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        if (AlgorithmProblemCycleButton.Content as string != "#242 · 1/3 ↻")
+        if (AlgorithmProblemCycleButton.Content as string != "#242 · 1/3")
             throw new InvalidDataException("循环到最后一道题后应回到第一题。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         SaveVerificationPng(Path.ChangeExtension(output, ".algorithm.png"));
+        var singleProblemTask = algorithmTask with
+        {
+            Id = "single-problem-algorithm",
+            PlannedProblems = [new(242, "有效的字母异位词", "哈希表")]
+        };
+        state = state with { Tasks = [.. ordinaryTasks, singleProblemTask] };
+        SelectTask(singleProblemTask);
+        UpdateDisplay();
+        if (AlgorithmProblemCycleButton.Content as string != "#242 · 1/1" ||
+            !AlgorithmProblemCycleButton.IsEnabled)
+            throw new InvalidDataException("只有一道预排题时题号选择器仍应可用。");
+        AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (AlgorithmProblemCycleButton.Content as string != "#242 · 1/1")
+            throw new InvalidDataException("只有一道预排题时点击不应切换题号。");
+        SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-single.png"));
         state = state with { Tasks = ordinaryTasks };
         SelectTask(ordinaryTasks.Single(item => item.Id == "fixture"));
         UpdateDisplay();
