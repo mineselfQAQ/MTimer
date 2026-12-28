@@ -226,7 +226,9 @@ public partial class CompactTimerWindow : Window
     private CompactTask? CurrentAlgorithmTask() =>
         selectedTask is { Status: not ("completed" or "cancelled") } task &&
         task.PlanDate == CompactBusinessDay.Current() &&
-        state.Goals?.Any(goal => goal.Id == task.GoalId && goal.ProgressMode == "Algorithm") == true
+        state.Goals?.Any(goal => goal.Id == task.GoalId && goal.ProgressMode == "Algorithm") == true &&
+        (task.PlannedProblems is not { Length: > 0 } problems ||
+            problems.Any(problem => !IsAlgorithmProblemCompleted(task, problem.Number)))
             ? task : null;
 
     private void UpdateAlgorithmControls()
@@ -376,7 +378,7 @@ public partial class CompactTimerWindow : Window
         state.Goals?.Any(goal => goal.Id == task.GoalId && goal.ProgressMode == "Algorithm") == true;
 
     private static bool IsAlgorithmProblemCompleted(CompactTask task, int number) =>
-        (task.AlgorithmAttempts ?? []).Any(attempt => attempt.Number == number);
+        (task.AlgorithmAttempts ?? []).Any(attempt => attempt.CompletedNumber == number);
 
     private bool HasUnansweredAlgorithmProblems() => AvailableTasks()
         .Where(task => task.Status is not ("completed" or "cancelled") && HasAlgorithmGoal(task))
@@ -1329,8 +1331,26 @@ public partial class CompactTimerWindow : Window
                     AlgorithmAttempts = [.. savedTask.AlgorithmAttempts ?? [],
                         new(attempt.AttemptId, problem.Number, attempt.Outcome)]
                 };
+                var responseTask = new
+                {
+                    savedTask.Id,
+                    savedTask.Title,
+                    savedTask.Status,
+                    savedTask.Version,
+                    savedTask.Progress,
+                    savedTask.PlanDate,
+                    savedTask.GoalId,
+                    savedTask.Priority,
+                    savedTask.PlannedProblems,
+                    AlgorithmAttempts = (savedTask.AlgorithmAttempts ?? []).Select(item => new
+                    {
+                        Problem = savedTask.PlannedProblems!.Single(problem => problem.Number == item.Number),
+                        item.Outcome,
+                        item.AttemptId
+                    }).ToArray()
+                };
                 return JsonResponse(HttpStatusCode.OK,
-                    JsonSerializer.Serialize(savedTask, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                    JsonSerializer.Serialize(responseTask, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
             })));
 
         window.SelectTask(algorithmTask);
@@ -1353,6 +1373,8 @@ public partial class CompactTimerWindow : Window
 
         await window.ProcessAlgorithmResultAsync(window.AlgorithmIncorrectButton);
         if (window.selectedTask?.Id != ordinaryTask.Id || window.state.Active is not null ||
+            window.AlgorithmProblemCycleButton.Visibility != Visibility.Collapsed ||
+            window.AlgorithmResultButtons.Visibility != Visibility.Collapsed ||
             window.statusMessage != "当天算法题已完成，计时已暂停" ||
             window.state.Tasks.Single(task => task.Id == algorithmTask.Id) is not
                 { Status: "pending", AlgorithmAttempts.Length: 2 } ||

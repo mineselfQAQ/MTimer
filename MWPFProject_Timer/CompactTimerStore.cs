@@ -15,7 +15,12 @@ internal record CompactTask(string Id, string Title, string Status, long Version
     public Dictionary<string, JsonElement>? AdditionalFields { get; init; }
 }
 internal record CompactPlannedProblem(int Number, string Title, string Category);
-internal record CompactAlgorithmAttempt(Guid AttemptId, int Number, string Outcome);
+internal record CompactAlgorithmAttempt(Guid AttemptId, int Number, string Outcome,
+    CompactPlannedProblem? Problem = null)
+{
+    [JsonIgnore]
+    public int CompletedNumber => Number > 0 ? Number : Problem?.Number ?? 0;
+}
 internal record CompactPendingAlgorithmAttempt(string PlatformUrl, string TaskId,
     CompactAlgorithmAttemptRequest Request);
 internal record PlatformConfiguration(string PlatformUrl);
