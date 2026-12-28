@@ -131,9 +131,12 @@ public partial class CompactTimerWindow : Window
         Top = area.Bottom - Height - 16;
     }
 
-    private CompactTask[] AvailableTasks() =>
+    private CompactTask[] TodayTasks() =>
         state.Tasks.Where(t => t.PlanDate == displayedDay && t.Status != "cancelled")
             .OrderBy(t => t.Priority).ThenBy(t => t.Id, StringComparer.Ordinal).ToArray();
+
+    private CompactTask[] AvailableTasks() => TodayTasks()
+        .Where(task => !IsAlgorithmTaskFinished(task)).ToArray();
 
     private void SelectTask(CompactTask? task, CompactGoal? goal = null)
     {
@@ -227,8 +230,7 @@ public partial class CompactTimerWindow : Window
         selectedTask is { Status: not ("completed" or "cancelled") } task &&
         task.PlanDate == CompactBusinessDay.Current() &&
         state.Goals?.Any(goal => goal.Id == task.GoalId && goal.ProgressMode == "Algorithm") == true &&
-        (task.PlannedProblems is not { Length: > 0 } problems ||
-            problems.Any(problem => !IsAlgorithmProblemCompleted(task, problem.Number)))
+        !IsAlgorithmTaskFinished(task)
             ? task : null;
 
     private void UpdateAlgorithmControls()
@@ -377,6 +379,10 @@ public partial class CompactTimerWindow : Window
     private bool HasAlgorithmGoal(CompactTask task) =>
         state.Goals?.Any(goal => goal.Id == task.GoalId && goal.ProgressMode == "Algorithm") == true;
 
+    private bool IsAlgorithmTaskFinished(CompactTask task) =>
+        HasAlgorithmGoal(task) && task.PlannedProblems is { Length: > 0 } problems &&
+        problems.All(problem => IsAlgorithmProblemCompleted(task, problem.Number));
+
     private static bool IsAlgorithmProblemCompleted(CompactTask task, int number) =>
         (task.AlgorithmAttempts ?? []).Any(attempt => attempt.CompletedNumber == number);
 
@@ -387,7 +393,7 @@ public partial class CompactTimerWindow : Window
 
     private (CompactTask Task, CompactPlannedProblem? Problem)? FindNextTaskAfterAlgorithm(string currentTaskId)
     {
-        var tasks = AvailableTasks()
+        var tasks = TodayTasks()
             .Where(task => task.Status is not ("completed" or "cancelled"))
             .ToArray();
         if (tasks.Length == 0) return null;
@@ -397,6 +403,7 @@ public partial class CompactTimerWindow : Window
         for (int offset = 1; offset <= tasks.Length; offset++)
         {
             var candidate = tasks[(startingIndex + offset) % tasks.Length];
+            if (IsAlgorithmTaskFinished(candidate)) continue;
             if (!HasAlgorithmGoal(candidate)) return (candidate, null);
 
             var problem = (candidate.PlannedProblems ?? [])
@@ -1382,6 +1389,13 @@ public partial class CompactTimerWindow : Window
             throw new InvalidDataException("当天最后一道算法题应登记结果、暂停计时并选择下一任务。");
 
         window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-queue-complete.png"));
+        window.SelectTask(window.state.Tasks.Single(task => task.Id == algorithmTask.Id));
+        window.UpdateDisplay();
+        if (window.selectedTask is not null || window.CurrentTaskName.Text != FreeStudyTitle ||
+            window.AlgorithmProblemCycleButton.Visibility != Visibility.Collapsed ||
+            window.AlgorithmResultButtons.Visibility != Visibility.Collapsed)
+            throw new InvalidDataException("重新切到已答完的算法任务时应跳过该任务并隐藏算法控件。");
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-question-hidden.png"));
         window.Close();
     }
 
