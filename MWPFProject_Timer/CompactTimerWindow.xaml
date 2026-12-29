@@ -23,9 +23,9 @@
             Focusable="True" MouseLeftButtonDown="Root_MouseLeftButtonDown">
         <Grid>
             <Grid.RowDefinitions>
-                <RowDefinition Height="26"/>
+                <RowDefinition Height="24"/>
                 <RowDefinition/>
-                <RowDefinition Height="32"/>
+                <RowDefinition Height="24"/>
             </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="28"/>
@@ -40,11 +40,11 @@
                 <Path Width="11" Height="8" Stretch="Uniform" Stroke="#1B1E22" StrokeThickness="1.8"
                       Data="M 1 1 L 5.5 6 L 10 1"/>
             </Button>
-            <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,3,14">
+            <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,3,20">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="15"/>
                     <RowDefinition Height="17"/>
-                    <RowDefinition Height="14"/>
+                    <RowDefinition Height="18"/>
                 </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -77,7 +77,7 @@
                          Background="Transparent" BorderThickness="0" Padding="0"
                          Foreground="#1B1E22" FontSize="13" VerticalContentAlignment="Center"/>
                 <TextBlock x:Name="CurrentTaskPhase" Grid.Row="2" Grid.ColumnSpan="2"
-                           Foreground="#2B3035" FontSize="11" FontWeight="SemiBold"
+                           Foreground="#2B3035" FontSize="12" FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" Visibility="Collapsed"/>
             </Grid>
