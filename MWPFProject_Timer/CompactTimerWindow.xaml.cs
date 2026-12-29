@@ -132,9 +132,43 @@ public partial class CompactTimerWindow : Window
         Top = area.Bottom - Height - 16;
     }
 
-    private CompactTask[] TodayTasks() =>
-        state.Tasks.Where(t => t.PlanDate == displayedDay && t.Status != "cancelled")
-            .OrderBy(t => t.Priority).ThenBy(t => t.Id, StringComparer.Ordinal).ToArray();
+    private CompactTask[] TodayTasks()
+    {
+        CompactTask[] tasks = state.Tasks
+            .Where(task => task.PlanDate == displayedDay && task.Status != "cancelled").ToArray();
+        Array.Sort(tasks, CompareTaskOrder);
+        return tasks;
+    }
+
+    private int CompareTaskOrder(CompactTask first, CompactTask second)
+    {
+        if (first.GoalId == second.GoalId)
+        {
+            int phaseOrder = TaskMilestoneOrder(first).CompareTo(TaskMilestoneOrder(second));
+            if (phaseOrder != 0) return phaseOrder;
+        }
+
+        int priorityOrder = first.Priority.CompareTo(second.Priority);
+        return priorityOrder != 0 ? priorityOrder : StringComparer.Ordinal.Compare(first.Id, second.Id);
+    }
+
+    private int TaskMilestoneOrder(CompactTask task)
+    {
+        if (task.MilestoneId is not { } milestoneId || task.GoalId is not { } goalId) return int.MaxValue;
+        var goal = state.Goals?.FirstOrDefault(item => item.Id == goalId && item.ProgressMode == "PhaseDays");
+        int index = Array.FindIndex(goal?.Milestones ?? [], milestone => milestone.Id == milestoneId);
+        return index < 0 ? int.MaxValue : index;
+    }
+
+    private CompactGoal? TaskGoal(CompactTask task) =>
+        state.Goals?.FirstOrDefault(goal => goal.Id == task.GoalId);
+
+    private string TaskDisplayTitle(CompactTask task) =>
+        TaskGoal(task) is { ProgressMode: "PhaseDays" } goal ? goal.Title : task.Title;
+
+    private string? TaskPhaseTitle(CompactTask task) => task.MilestoneId is { } milestoneId
+        ? TaskGoal(task)?.Milestones?.FirstOrDefault(milestone => milestone.Id == milestoneId)?.Title
+        : null;
 
     private CompactTask[] AvailableTasks() => TodayTasks()
         .Where(task => !IsAlgorithmTaskFinished(task)).ToArray();
@@ -144,7 +178,10 @@ public partial class CompactTimerWindow : Window
         recoveredSelection = null;
         selectedTask = task;
         selectedGoal = goal;
-        CurrentTaskName.Text = task?.Title ?? goal?.Title ?? FreeStudyTitle;
+        CurrentTaskName.Text = task is null ? goal?.Title ?? FreeStudyTitle : TaskDisplayTitle(task);
+        CurrentTaskPhase.Text = task is null ? string.Empty : TaskPhaseTitle(task) ?? string.Empty;
+        CurrentTaskPhase.Visibility = string.IsNullOrWhiteSpace(CurrentTaskPhase.Text)
+            ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void RefreshIdleSelection()
@@ -182,8 +219,8 @@ public partial class CompactTimerWindow : Window
                 ?? (previous.PlanDate != displayedDay
                     ? state.Tasks.FirstOrDefault(task => task.Id == previous.Id && task.Status != "cancelled")
                     : null);
-            if (CurrentTaskName.Text.Trim() == previous.Title)
-                CurrentTaskName.Text = selectedTask?.Title ?? FreeStudyTitle;
+            if (CurrentTaskName.Text.Trim() == TaskDisplayTitle(previous))
+                SelectTask(selectedTask);
         }
         else if (selectedGoal is { } goal && CurrentTaskName.Text.Trim() == goal.Title)
         {
@@ -225,7 +262,7 @@ public partial class CompactTimerWindow : Window
 
     private bool CanComplete() => !syncing && configurationError is null &&
         selectedTask is { Status: not ("completed" or "cancelled") } task &&
-        task.PlanDate == CompactBusinessDay.Current() && task.Title == CurrentTaskName.Text.Trim();
+        task.PlanDate == CompactBusinessDay.Current() && TaskDisplayTitle(task) == CurrentTaskName.Text.Trim();
 
     private CompactTask? CurrentAlgorithmTask()
     {
@@ -550,7 +587,7 @@ public partial class CompactTimerWindow : Window
     {
         string title = CurrentTaskName.Text.Trim();
         string? goalId = state.Active?.GoalId
-            ?? (selectedTask?.Title == title ? selectedTask.GoalId : null)
+            ?? (selectedTask is { } task && TaskDisplayTitle(task) == title ? task.GoalId : null)
             ?? (selectedGoal?.Title == title ? selectedGoal.Id : null)
             ?? (recoveredSelection?.Title == title ? recoveredSelection.GoalId : null);
         return goalId is null ? null : state.Goals?.FirstOrDefault(goal => goal.Id == goalId);
@@ -617,7 +654,8 @@ public partial class CompactTimerWindow : Window
     {
         string title = CurrentTaskName.Text.Trim();
         var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
-        var task = selectedTask?.Title == title ? selectedTask : null;
+        var task = selectedTask is { } selected &&
+            (TaskDisplayTitle(selected) == title || selected.Title == title) ? selected : null;
         string? taskId = state.Active?.TaskId ?? task?.Id ?? restored?.TaskId;
         string? goalId = state.Active?.GoalId ?? task?.GoalId
             ?? (selectedGoal?.Title == title ? selectedGoal.Id : null) ?? restored?.GoalId;
@@ -696,7 +734,8 @@ public partial class CompactTimerWindow : Window
             return;
         }
         var now = DateTimeOffset.UtcNow;
-        var task = selectedTask is { } current && current.Title == title ? current : null;
+        var task = selectedTask is { } current &&
+            (TaskDisplayTitle(current) == title || current.Title == title) ? current : null;
         var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
         var goalId = task?.GoalId ?? (selectedGoal is { } goal && goal.Title == title ? goal.Id : restored?.GoalId);
         state = state with { Active = new(Guid.NewGuid().ToString("N"),
@@ -1066,6 +1105,27 @@ public partial class CompactTimerWindow : Window
         if (selectedTask?.Id != "fixture" || new Uri(new Uri(platform), "?page=planning").Query != "?page=planning")
             throw new InvalidDataException("小窗任务切换或网页地址验证失败。");
         SaveVerificationPng(Path.ChangeExtension(output, ".today.png"));
+        var phaseTasks = state.Tasks;
+        var phaseGoals = state.Goals;
+        var phaseGoal = new CompactGoal("phase-goal", "心核汇总", "active", ProgressMode: "PhaseDays",
+            Milestones: [new("phase-one", "心核服务端解读", 0, 7), new("phase-two", "服务端汇总", 0, 7)]);
+        var firstPhase = new CompactTask("phase-first", "心核汇总", "pending", PlanDate: today,
+            GoalId: phaseGoal.Id, Priority: 4, MilestoneId: "phase-one");
+        var secondPhase = new CompactTask("phase-second", "心核汇总", "pending", PlanDate: today,
+            GoalId: phaseGoal.Id, Priority: 1, MilestoneId: "phase-two");
+        state = state with { Tasks = [secondPhase, firstPhase], Goals = [phaseGoal] };
+        SelectTask(null);
+        MoveCurrentTask(1);
+        if (selectedTask?.Id != firstPhase.Id || CurrentTaskName.Text != phaseGoal.Title ||
+            CurrentTaskPhase.Text != "心核服务端解读")
+            throw new InvalidDataException("阶段任务应显示父目标，并按目标配置顺序选中第一个子项。");
+        SaveVerificationPng(Path.ChangeExtension(output, ".phases.png"));
+        MoveCurrentTask(1);
+        if (selectedTask?.Id != secondPhase.Id || CurrentTaskName.Text != phaseGoal.Title ||
+            CurrentTaskPhase.Text != "服务端汇总")
+            throw new InvalidDataException("同一父目标的多个阶段应按配置顺序切换。");
+        state = state with { Tasks = phaseTasks, Goals = phaseGoals };
+        SelectTask(null);
         var ordinaryTasks = state.Tasks;
         var algorithmTask = new CompactTask("scheduled-algorithm", "算法题", "pending", PlanDate: today,
             GoalId: "algorithm", PlannedProblems:

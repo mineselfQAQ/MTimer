@@ -40,17 +40,18 @@
                 <Path Width="11" Height="8" Stretch="Uniform" Stroke="#1B1E22" StrokeThickness="1.8"
                       Data="M 1 1 L 5.5 6 L 10 1"/>
             </Button>
-            <Grid Grid.Row="1" Grid.Column="1" Margin="0,3,3,16">
+            <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,3,14">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="18"/>
-                    <RowDefinition Height="22"/>
+                    <RowDefinition Height="15"/>
+                    <RowDefinition Height="17"/>
+                    <RowDefinition Height="14"/>
                 </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <TextBlock Text="当前任务:" Foreground="#1B1E22"
-                           FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                           FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 <Button x:Name="AlgorithmProblemCycleButton" Grid.Column="1" Padding="4,1"
                         Background="#EDF3F7" Foreground="#315166" BorderThickness="0"
                         FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"
@@ -72,9 +73,13 @@
                                Foreground="#315166"/>
                 </Border>
                 <TextBox x:Name="CurrentTaskName" Grid.Row="1" Grid.ColumnSpan="2"
-                         Text="自由学习" MinHeight="19" Margin="0,2,3,0"
+                         Text="自由学习" MinHeight="17" Margin="0,1,3,0"
                          Background="Transparent" BorderThickness="0" Padding="0"
                          Foreground="#1B1E22" FontSize="13" VerticalContentAlignment="Center"/>
+                <TextBlock x:Name="CurrentTaskPhase" Grid.Row="2" Grid.ColumnSpan="2"
+                           Foreground="#2B3035" FontSize="11" FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" Visibility="Collapsed"/>
             </Grid>
             <TextBlock x:Name="Counter" Grid.Row="1" Grid.Column="2" Text="00:00"
                        Foreground="Black" FontSize="24" FontWeight="Bold"

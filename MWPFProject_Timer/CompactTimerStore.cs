@@ -9,7 +9,7 @@ namespace MWPFProject_Timer;
 internal record CompactTask(string Id, string Title, string Status, long Version = 0, int Progress = 0,
     string? PlanDate = null, string? GoalId = null, int Priority = 3,
     CompactPlannedProblem[]? PlannedProblems = null,
-    CompactAlgorithmAttempt[]? AlgorithmAttempts = null)
+    CompactAlgorithmAttempt[]? AlgorithmAttempts = null, string? MilestoneId = null)
 {
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalFields { get; init; }
@@ -24,8 +24,9 @@ internal record CompactAlgorithmAttempt(Guid AttemptId, int Number, string Outco
 internal record CompactPendingAlgorithmAttempt(string PlatformUrl, string TaskId,
     CompactAlgorithmAttemptRequest Request);
 internal record PlatformConfiguration(string PlatformUrl);
+internal record CompactMilestone(string Id, string Title, int Progress, int? PlannedDays = null);
 internal record CompactGoal(string Id, string Title, string Status, int? WorkdayLimit = null,
-    string? ProgressMode = null);
+    string? ProgressMode = null, CompactMilestone[]? Milestones = null);
 internal record CompactPlanning(CompactTask[] Tasks, CompactGoal[]? Goals = null);
 internal record CompactEntry(string Id, string? TaskId, string Title, string DeviceId,
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds,
