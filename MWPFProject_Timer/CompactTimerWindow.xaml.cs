@@ -498,7 +498,8 @@ public partial class CompactTimerWindow : Window
         CurrentTaskState.Foreground = errorLabel is not null ? Brushes.IndianRed
             : pending is not null ? Brushes.DarkGoldenrod : Brushes.ForestGreen;
         CurrentTaskState.ToolTip = detail;
-        CompactIndicator.Background = errorLabel is not null ? Brushes.IndianRed
+        bool indicatorError = configurationError is not null || syncSaveFailed || statusMessage is not null;
+        CompactIndicator.Background = indicatorError ? Brushes.IndianRed
             : state.Active is null ? Brushes.White : Brushes.LimeGreen;
         CompactIndicator.ToolTip = detail;
         StartButton.IsEnabled = state.Active is null;
@@ -1582,6 +1583,8 @@ public partial class CompactTimerWindow : Window
         window.VerifySyncDisplay("已进行0分钟", red: false);
         await window.SyncAsync();
         window.VerifySyncDisplay("同步异常", red: true);
+        if (window.CompactIndicator.Background != Brushes.White)
+            throw new InvalidDataException("空闲时的同步异常不应改变计时状态灯。");
         if (!ReadDiagnostics(fixture.DirectoryPath).Any(item =>
                 item.GetProperty("eventName").GetString() == "sync.failed" &&
                 item.GetProperty("failures").GetInt32() == SyncWarningThreshold &&
@@ -1663,6 +1666,16 @@ public partial class CompactTimerWindow : Window
         window.Start_Click(window, new RoutedEventArgs());
         if (fixture.Load().Active is null || !window.elapsed.IsRunning)
             throw new InvalidDataException("诊断日志不可写时仍应能开始计时并保存检查点。");
+        responses.Enqueue(HttpStatusCode.ServiceUnavailable);
+        await window.SyncAsync();
+        responses.Enqueue(HttpStatusCode.ServiceUnavailable);
+        await window.SyncAsync();
+        responses.Enqueue(HttpStatusCode.ServiceUnavailable);
+        await window.SyncAsync();
+        window.VerifySyncDisplay("同步异常", red: true);
+        if (window.state.Active is null || window.CompactIndicator.Background != Brushes.LimeGreen)
+            throw new InvalidDataException("连续同步失败时，活动计时应保持绿灯。");
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".sync-failed-running.png"));
         window.StopSession();
         if (fixture.Load().Active is not null)
             throw new InvalidDataException("诊断日志不可写时仍应能停止和保存计时。");
@@ -1694,7 +1707,7 @@ public partial class CompactTimerWindow : Window
 
     private void VerifySyncDisplay(string message, bool red)
     {
-        if (CurrentTaskState.Text != message || (CompactIndicator.Background == Brushes.IndianRed) != red)
+        if (CurrentTaskState.Text != message || (CurrentTaskState.Foreground == Brushes.IndianRed) != red)
             throw new InvalidDataException($"同步界面状态错误，应显示「{message}」。");
     }
 
