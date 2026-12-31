@@ -104,11 +104,19 @@ internal sealed class CompactPlatformClient : IDisposable
     }
     internal CompactPlatformClient(string url, HttpMessageHandler? handler = null)
     {
-        http = new HttpClient(handler ?? new HttpClientHandler { AllowAutoRedirect = false })
+        string normalizedUrl = NormalizeUrl(url);
+        http = new HttpClient(handler ?? CreateHandler(normalizedUrl))
         {
-            BaseAddress = new Uri(NormalizeUrl(url)),
+            BaseAddress = new Uri(normalizedUrl),
             Timeout = TimeSpan.FromSeconds(15)
         };
+    }
+
+    private static HttpMessageHandler CreateHandler(string normalizedUrl)
+    {
+        var uri = new Uri(normalizedUrl);
+        bool isTailscaleHost = uri.Host.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase);
+        return new HttpClientHandler { AllowAutoRedirect = false, UseProxy = !isTailscaleHost };
     }
     internal async Task<CompactPlanning> ReadPlanningAsync() =>
         await http.GetFromJsonAsync<CompactPlanning>("api/planning")
