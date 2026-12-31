@@ -14,14 +14,16 @@ internal record CompactTask(string Id, string Title, string Status, long Version
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalFields { get; init; }
 }
-internal record CompactPlannedProblem(int Number, string Title, string Category);
+internal record CompactPlannedProblem(int Number, string Title, string Category,
+    string? CarriedFromDate = null);
 internal record CompactAlgorithmAttempt(Guid AttemptId, int Number, string Outcome,
-    CompactPlannedProblem? Problem = null)
+    CompactPlannedProblem? Problem = null, string? DeviceId = null,
+    DateTimeOffset? SubmittedAt = null, string? Resolution = null)
 {
     [JsonIgnore]
     public int CompletedNumber => Number > 0 ? Number : Problem?.Number ?? 0;
 }
-internal record CompactPendingAlgorithmAttempt(string PlatformUrl, string TaskId,
+internal record CompactPendingAlgorithmAttempt(string PlatformUrl, string? TaskId,
     CompactAlgorithmAttemptRequest Request);
 internal record PlatformConfiguration(string PlatformUrl);
 internal record CompactMilestone(string Id, string Title, int Progress, int? PlannedDays = null);
@@ -43,7 +45,9 @@ internal record CompactState(string PlatformUrl, string DeviceId, CompactTask[] 
 internal record CompactGoalTimeRequest(string GoalId, string PlanDate, CompactEntry Entry);
 internal record CompactCheckpointRequest(string WorkDate, CompactEntry Entry);
 internal record CompactGoalTimeResult(CompactTask? Task, CompactRecordedEntry? Entry = null);
-internal record CompactAlgorithmAttemptRequest(Guid AttemptId, int Number, string Outcome);
+internal record CompactAlgorithmAttemptRequest(Guid AttemptId, int Number, string Outcome,
+    string? WorkDate = null, string? GoalId = null, string? DeviceId = null,
+    DateTimeOffset? SubmittedAt = null, string? TaskId = null);
 
 internal sealed class CompactTimerStore
 {
@@ -142,9 +146,8 @@ internal sealed class CompactPlatformClient : IDisposable
         => await PostAsync<CompactTask, CompactTask>("api/planning/tasks",
             task with { Status = "completed", Progress = 100 });
 
-    internal Task<CompactTask> RecordAlgorithmAttemptAsync(string taskId, CompactAlgorithmAttemptRequest attempt)
-        => PostAsync<CompactAlgorithmAttemptRequest, CompactTask>(
-            $"api/planning/tasks/{Uri.EscapeDataString(taskId)}/algorithm-attempts", attempt);
+    internal Task<CompactTask> RecordAlgorithmAttemptAsync(CompactAlgorithmAttemptRequest attempt)
+        => PostAsync<CompactAlgorithmAttemptRequest, CompactTask>("api/planning/algorithm-attempts", attempt);
 
     private async Task<TResponse> PostAsync<TBody, TResponse>(string path, TBody body)
     {

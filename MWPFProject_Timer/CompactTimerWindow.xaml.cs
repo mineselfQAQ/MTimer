@@ -15,6 +15,7 @@ namespace MWPFProject_Timer;
 
 public partial class CompactTimerWindow : Window
 {
+    private enum PlatformReachability { Unknown, Checking, Reachable, Offline }
     private const int SyncWarningThreshold = 3;
     private const long WorkdayThresholdSeconds = 15 * 60;
     private readonly CompactTimerStore store;
@@ -35,6 +36,7 @@ public partial class CompactTimerWindow : Window
     private int consecutiveSyncFailures;
     private bool syncSaveFailed;
     private string? syncIssue;
+    private PlatformReachability platformReachability;
     private readonly DispatcherTimer pulse = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly Stopwatch elapsed = new();
     private bool syncing;
@@ -101,13 +103,17 @@ public partial class CompactTimerWindow : Window
         try
         {
             platformUrl = store.LoadPlatformUrl();
-            if (state.Outbox.Count > 0 &&
+            bool timeQueueAddressMismatch = state.Outbox.Count > 0 &&
                 (string.IsNullOrWhiteSpace(state.PlatformUrl) ||
-                 !string.Equals(state.PlatformUrl.TrimEnd('/') + "/", platformUrl, StringComparison.OrdinalIgnoreCase)))
+                 !string.Equals(state.PlatformUrl.TrimEnd('/') + "/", platformUrl, StringComparison.OrdinalIgnoreCase));
+            bool algorithmQueueAddressMismatch = (state.PendingAlgorithmAttempts ?? []).Any(item =>
+                !string.Equals(item.PlatformUrl.TrimEnd('/') + "/", platformUrl, StringComparison.OrdinalIgnoreCase));
+            if (timeQueueAddressMismatch || algorithmQueueAddressMismatch)
             {
-                configurationError = "待上传记录属于其他地址，请先核对配置。";
+                configurationError = "待上传内容属于其他地址，请先核对配置。";
                 diagnostics.Write("config.queue_address_mismatch", "核对队列所属中台",
-                    "保留本机队列并暂停同步", pending: state.Outbox.Count);
+                    "保留本机队列并暂停同步",
+                    pending: state.Outbox.Count + (state.PendingAlgorithmAttempts?.Length ?? 0));
                 return;
             }
             if (state.PlatformUrl != platformUrl)
@@ -136,6 +142,18 @@ public partial class CompactTimerWindow : Window
     {
         CompactTask[] tasks = state.Tasks
             .Where(task => task.PlanDate == displayedDay && task.Status != "cancelled").ToArray();
+        foreach (var goal in state.Goals ?? [])
+        {
+            if (goal.ProgressMode != "Algorithm" || goal.Status is "completed" or "cancelled" ||
+                tasks.Any(task => task.GoalId == goal.Id && task.Status is not ("completed" or "cancelled")))
+                continue;
+
+            var carry = LocalCarryoverProblems(goal.Id, displayedDay, []);
+            if (carry.Length == 0) continue;
+            tasks = [.. tasks, new CompactTask(
+                $"offline-carryover:{goal.Id}:{displayedDay}", goal.Title, "pending",
+                PlanDate: displayedDay, GoalId: goal.Id, PlannedProblems: carry)];
+        }
         Array.Sort(tasks, CompareTaskOrder);
         return tasks;
     }
@@ -216,6 +234,10 @@ public partial class CompactTimerWindow : Window
         if (selectedTask is { } previous)
         {
             selectedTask = AvailableTasks().FirstOrDefault(task => task.Id == previous.Id)
+                ?? (IsProvisionalAlgorithmTask(previous)
+                    ? AvailableTasks().FirstOrDefault(task =>
+                        task.PlanDate == previous.PlanDate && task.GoalId == previous.GoalId)
+                    : null)
                 ?? (previous.PlanDate != displayedDay
                     ? state.Tasks.FirstOrDefault(task => task.Id == previous.Id && task.Status != "cancelled")
                     : null);
@@ -262,12 +284,17 @@ public partial class CompactTimerWindow : Window
 
     private bool CanComplete() => !syncing && configurationError is null &&
         selectedTask is { Status: not ("completed" or "cancelled") } task &&
+        !IsProvisionalAlgorithmTask(task) &&
         task.PlanDate == CompactBusinessDay.Current() && TaskDisplayTitle(task) == CurrentTaskName.Text.Trim();
+
+    private static bool IsProvisionalAlgorithmTask(CompactTask task) =>
+        task.Id.StartsWith("offline-carryover:", StringComparison.Ordinal);
 
     private CompactTask? CurrentAlgorithmTask()
     {
         if (selectedTask is not { } selected) return null;
-        CompactTask? task = state.Tasks.FirstOrDefault(item => item.Id == selected.Id);
+        CompactTask? task = state.Tasks.FirstOrDefault(item => item.Id == selected.Id)
+            ?? (IsProvisionalAlgorithmTask(selected) ? selected : null);
         return task is { Status: not ("completed" or "cancelled") } &&
             task.PlanDate == CompactBusinessDay.Current() &&
             state.Goals?.Any(goal => goal.Id == task.GoalId && goal.ProgressMode == "Algorithm") == true &&
@@ -278,7 +305,7 @@ public partial class CompactTimerWindow : Window
     private void UpdateAlgorithmControls()
     {
         CompactTask? task = CurrentAlgorithmTask();
-        var problems = task?.PlannedProblems ?? [];
+        CompactPlannedProblem[] problems = task is null ? [] : AlgorithmProblems(task);
         CompactPlannedProblem[] unansweredProblems = task is null
             ? [] : UnansweredAlgorithmProblems(task);
         if (task?.Id != selectedAlgorithmTaskId)
@@ -297,10 +324,10 @@ public partial class CompactTimerWindow : Window
         int currentIndex = Array.FindIndex(unansweredProblems,
             problem => problem.Number == selectedAlgorithmProblemNumber);
         AlgorithmProblemCycleButton.Visibility = isAlgorithmTask ? Visibility.Visible : Visibility.Collapsed;
-        AlgorithmProblemCycleButton.IsEnabled = hasProblems;
+        AlgorithmProblemCycleButton.IsEnabled = unansweredProblems.Length > 1;
         AlgorithmProblemCycleButton.Content = problems.Length == 0 ? "未安排题目"
             : !hasProblems ? "已完成"
-            : $"#{selectedAlgorithmProblemNumber} 剩余{unansweredProblems.Length - currentIndex - 1}";
+            : $"#{selectedAlgorithmProblemNumber} 待做{unansweredProblems.Length - currentIndex}";
         AlgorithmProblemCycleButton.ToolTip = hasProblems
             ? "点击切换当前题目\n" + string.Join("\n", unansweredProblems.Select(problem =>
                 $"#{problem.Number} {problem.Title}"))
@@ -308,7 +335,7 @@ public partial class CompactTimerWindow : Window
             : "已结算题目不会再显示。";
 
         AlgorithmResultButtons.Visibility = isAlgorithmTask ? Visibility.Visible : Visibility.Collapsed;
-        bool resultEnabled = hasProblems && !syncing && configurationError is null;
+        bool resultEnabled = hasProblems && configurationError is null;
         AlgorithmCorrectButton.IsEnabled = resultEnabled;
         AlgorithmNeedsReviewButton.IsEnabled = resultEnabled;
         AlgorithmIncorrectButton.IsEnabled = resultEnabled;
@@ -330,8 +357,65 @@ public partial class CompactTimerWindow : Window
         UpdateDisplay();
     }
 
-    private static CompactPlannedProblem[] UnansweredAlgorithmProblems(CompactTask task) =>
-        (task.PlannedProblems ?? []).Where(problem =>
+    private CompactPlannedProblem[] AlgorithmProblems(CompactTask task)
+    {
+        CompactPlannedProblem[] planned = task.PlannedProblems ?? [];
+        return task.GoalId is { } goalId && task.PlanDate == displayedDay && IsCarryoverTarget(task)
+            ? LocalCarryoverProblems(goalId, displayedDay, planned)
+            : planned;
+    }
+
+    private bool IsCarryoverTarget(CompactTask task)
+    {
+        CompactTask? scheduledTarget = state.Tasks
+            .Where(item => item.GoalId == task.GoalId && item.PlanDate == displayedDay &&
+                item.Status is not ("completed" or "cancelled"))
+            .OrderBy(item => item.Priority)
+            .ThenBy(item => item.Id, StringComparer.Ordinal)
+            .FirstOrDefault();
+        return scheduledTarget is null
+            ? IsProvisionalAlgorithmTask(task)
+            : scheduledTarget.Id == task.Id;
+    }
+
+    private CompactPlannedProblem[] LocalCarryoverProblems(
+        string goalId, string workDate, CompactPlannedProblem[] planned)
+    {
+        var alreadyPlanned = planned.Select(problem => problem.Number).ToHashSet();
+        var attempted = state.Tasks
+            .Where(task => task.GoalId == goalId && task.PlanDate is { } date &&
+                string.CompareOrdinal(date, workDate) <= 0)
+            .SelectMany(task => task.AlgorithmAttempts ?? [])
+            .Where(attempt => attempt.Resolution != "discarded" && attempt.Resolution != "duplicate")
+            .Select(attempt => attempt.CompletedNumber)
+            .ToHashSet();
+
+        foreach (var pending in state.PendingAlgorithmAttempts ?? [])
+        {
+            CompactTask? source = pending.TaskId is null
+                ? null : state.Tasks.FirstOrDefault(task => task.Id == pending.TaskId);
+            bool sameGoal = pending.Request.GoalId == goalId || source?.GoalId == goalId;
+            bool occurredByDate = pending.Request.WorkDate is null ||
+                string.CompareOrdinal(pending.Request.WorkDate, workDate) <= 0;
+            if (sameGoal && occurredByDate) attempted.Add(pending.Request.Number);
+        }
+
+        var carry = state.Tasks
+            .Where(task => task.GoalId == goalId && task.PlanDate is { } date &&
+                string.CompareOrdinal(date, workDate) < 0)
+            .OrderBy(task => task.PlanDate, StringComparer.Ordinal)
+            .ThenBy(task => task.Priority)
+            .ThenBy(task => task.Id, StringComparer.Ordinal)
+            .SelectMany(task => (task.PlannedProblems ?? [])
+                .Where(problem => !attempted.Contains(problem.Number) && !alreadyPlanned.Contains(problem.Number))
+                .Select(problem => problem with { CarriedFromDate = task.PlanDate }))
+            .DistinctBy(problem => problem.Number)
+            .ToArray();
+        return [.. carry, .. planned];
+    }
+
+    private CompactPlannedProblem[] UnansweredAlgorithmProblems(CompactTask task) =>
+        AlgorithmProblems(task).Where(problem =>
             !IsAlgorithmProblemCompleted(task, problem.Number)).ToArray();
 
     private void SetStatusMessage(string? message, bool isError = false)
@@ -345,112 +429,79 @@ public partial class CompactTimerWindow : Window
     private async void RecordAlgorithmResult_Click(object sender, RoutedEventArgs e) =>
         await ProcessAlgorithmResultAsync(sender);
 
-    private async Task ProcessAlgorithmResultAsync(object sender)
+    private Task ProcessAlgorithmResultAsync(object sender)
     {
         if (sender is not Button { Tag: string outcome } || outcome is not ("correct" or "needsReview" or "incorrect") ||
             CurrentAlgorithmTask() is not { } task || selectedAlgorithmProblemNumber is not { } number)
-            return;
+            return Task.CompletedTask;
 
-        if (await RecordAlgorithmAttemptAsync(task, number, outcome))
+        if (CacheAlgorithmAttempt(task, number, outcome))
             AdvanceAlgorithmQueue(task, number);
+        return Task.CompletedTask;
     }
 
-    private async Task<bool> RecordAlgorithmAttemptAsync(CompactTask task, int number, string outcome)
+    private bool CacheAlgorithmAttempt(CompactTask task, int number, string outcome)
     {
-        if (syncing || configurationError is not null || platformUrl is null ||
-            task.PlannedProblems?.FirstOrDefault(problem => problem.Number == number) is not { } problem)
+        if (configurationError is not null || platformUrl is null ||
+            AlgorithmProblems(task).FirstOrDefault(problem => problem.Number == number) is not { } problem ||
+            task.GoalId is not { } goalId)
             return false;
 
         var pending = (state.PendingAlgorithmAttempts ?? []).FirstOrDefault(item =>
-            item.TaskId == task.Id && item.Request.Number == number && item.Request.Outcome == outcome);
-        if (pending is not null &&
-            !string.Equals(pending.PlatformUrl, platformUrl, StringComparison.OrdinalIgnoreCase))
+            item.Request.GoalId == goalId && item.Request.WorkDate == CompactBusinessDay.Current() &&
+            item.Request.Number == number);
+        if (pending is not null)
         {
-            SetStatusMessage("未确认结果属于另一个中台，请先核对设置", isError: true);
+            SetStatusMessage($"#{number} 已保存，等待自动同步");
             UpdateDisplay();
             return false;
         }
 
-        CompactPendingAlgorithmAttempt record;
+        var request = new CompactAlgorithmAttemptRequest(Guid.NewGuid(), number, outcome,
+            CompactBusinessDay.Current(), goalId, state.DeviceId, DateTimeOffset.UtcNow,
+            IsProvisionalAlgorithmTask(task) ? null : task.Id);
+        var record = new CompactPendingAlgorithmAttempt(platformUrl,
+            IsProvisionalAlgorithmTask(task) ? null : task.Id, request);
         try
         {
-            record = pending ?? new(platformUrl, task.Id, new(Guid.NewGuid(), number, outcome));
-            if (pending is null)
+            var queued = state with
             {
-                var queued = state with
-                {
-                    PendingAlgorithmAttempts = [.. (state.PendingAlgorithmAttempts ?? []), record]
-                };
-                store.Save(queued);
-                state = queued;
-            }
+                PendingAlgorithmAttempts = [.. (state.PendingAlgorithmAttempts ?? []), record]
+            };
+            store.Save(queued);
+            state = queued;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             diagnostics.Write("algorithm.queue_failed", "保存待登记作答", "未向中台发送作答结果", ex);
-            SetStatusMessage("本地保存失败，未登记结果", isError: true);
+            SetStatusMessage("本地保存失败，题目未切换", isError: true);
             UpdateDisplay();
             return false;
         }
 
-        syncing = true;
+        SetStatusMessage($"已存 #{number}");
         UpdateDisplay();
-        try
-        {
-            using var client = createPlatformClient(platformUrl);
-            var saved = await client.RecordAlgorithmAttemptAsync(task.Id, record.Request);
-            if (closed) return false;
-            var next = state with
-            {
-                Tasks = state.Tasks.Select(item => item.Id == saved.Id ? saved : item).ToArray(),
-                PendingAlgorithmAttempts = (state.PendingAlgorithmAttempts ?? [])
-                    .Where(item => item.Request.AttemptId != record.Request.AttemptId).ToArray()
-            };
-            store.Save(next);
-            state = next;
-            SetStatusMessage($"#{number} 已记录{outcome switch
-            {
-                "correct" => "正确",
-                "needsReview" => "非最优解",
-                _ => "错误"
-            }}");
-            return true;
-        }
-        catch (HttpRequestException ex) when (ex.StatusCode is
-            HttpStatusCode.BadRequest or HttpStatusCode.Conflict or HttpStatusCode.NotFound)
-        {
-            diagnostics.Write("algorithm.record_failed", "登记算法作答", "提示同步当天题单后重试", ex);
-            SetStatusMessage("登记失败，请同步题单后重试", isError: true);
-            return false;
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or
-            ArgumentException or IOException or UnauthorizedAccessException or JsonException or
-            InvalidDataException or InvalidOperationException or KeyNotFoundException)
-        {
-            diagnostics.Write("algorithm.record_failed", "登记算法作答", "保留提交标识供用户重试", ex);
-            SetStatusMessage("结果未确认，请重按同一按钮", isError: true);
-            return false;
-        }
-        finally
-        {
-            syncing = false;
-            if (!closed) UpdateDisplay();
-        }
+        return true;
     }
 
     private bool HasAlgorithmGoal(CompactTask task) =>
         state.Goals?.Any(goal => goal.Id == task.GoalId && goal.ProgressMode == "Algorithm") == true;
 
     private bool IsAlgorithmTaskFinished(CompactTask task) =>
-        HasAlgorithmGoal(task) && task.PlannedProblems is { Length: > 0 } problems &&
+        HasAlgorithmGoal(task) && AlgorithmProblems(task) is { Length: > 0 } problems &&
         problems.All(problem => IsAlgorithmProblemCompleted(task, problem.Number));
 
-    private static bool IsAlgorithmProblemCompleted(CompactTask task, int number) =>
-        (task.AlgorithmAttempts ?? []).Any(attempt => attempt.CompletedNumber == number);
+    private bool IsAlgorithmProblemCompleted(CompactTask task, int number) =>
+        (task.AlgorithmAttempts ?? []).Any(attempt =>
+            attempt.CompletedNumber == number && attempt.Resolution != "discarded") ||
+        (state.PendingAlgorithmAttempts ?? []).Any(pending =>
+            pending.Request.Number == number &&
+            (pending.Request.GoalId == task.GoalId || pending.TaskId == task.Id) &&
+            pending.Request.WorkDate == task.PlanDate);
 
     private bool HasUnansweredAlgorithmProblems() => AvailableTasks()
         .Where(task => task.Status is not ("completed" or "cancelled") && HasAlgorithmGoal(task))
-        .Any(task => (task.PlannedProblems ?? [])
+        .Any(task => AlgorithmProblems(task)
             .Any(problem => !IsAlgorithmProblemCompleted(task, problem.Number)));
 
     private (CompactTask Task, CompactPlannedProblem? Problem)? FindNextTaskAfterAlgorithm(string currentTaskId)
@@ -468,7 +519,7 @@ public partial class CompactTimerWindow : Window
             if (IsAlgorithmTaskFinished(candidate)) continue;
             if (!HasAlgorithmGoal(candidate)) return (candidate, null);
 
-            var problem = (candidate.PlannedProblems ?? [])
+            var problem = AlgorithmProblems(candidate)
                 .FirstOrDefault(item => !IsAlgorithmProblemCompleted(candidate, item.Number));
             if (problem is not null) return (candidate, problem);
         }
@@ -478,10 +529,11 @@ public partial class CompactTimerWindow : Window
 
     private void AdvanceAlgorithmQueue(CompactTask task, int number)
     {
-        var updatedTask = state.Tasks.FirstOrDefault(item => item.Id == task.Id);
+        var updatedTask = state.Tasks.FirstOrDefault(item => item.Id == task.Id)
+            ?? (IsProvisionalAlgorithmTask(task) ? task : null);
         if (updatedTask is null) return;
 
-        var problems = updatedTask.PlannedProblems ?? [];
+        var problems = AlgorithmProblems(updatedTask);
         int currentIndex = Array.FindIndex(problems, problem => problem.Number == number);
         if (currentIndex < 0) currentIndex = problems.Length - 1;
         var nextProblem = Enumerable.Range(1, problems.Length)
@@ -492,7 +544,7 @@ public partial class CompactTimerWindow : Window
         {
             selectedAlgorithmTaskId = updatedTask.Id;
             selectedAlgorithmProblemNumber = nextProblem.Number;
-            SetStatusMessage($"已登记 #{number}，切换到 #{nextProblem.Number}");
+            SetStatusMessage($"已存 #{number} → #{nextProblem.Number}");
             UpdateDisplay();
             return;
         }
@@ -508,12 +560,12 @@ public partial class CompactTimerWindow : Window
             selectedAlgorithmProblemNumber = target.Problem?.Number;
             SetStatusMessage(HasUnansweredAlgorithmProblems()
                 ? "已切换任务，计时已暂停"
-                : "当天算法题已完成，计时已暂停");
+                : "作答已保存，计时已暂停");
         }
         else
         {
             SelectTask(null);
-            SetStatusMessage("当天算法题已完成，计时已暂停");
+            SetStatusMessage("作答已保存，计时已暂停");
         }
 
         UpdateDisplay();
@@ -549,7 +601,11 @@ public partial class CompactTimerWindow : Window
         string? displayMessage = configurationError is not null ? "配置异常"
             : syncSaveFailed ? "本地保存失败"
             : statusMessage ?? (syncWarning ? "同步异常" : null);
-        string? pending = state.Outbox.Count > 0 ? $"待上传 {state.Outbox.Count} 条" : null;
+        var pendingParts = new List<string>();
+        if (state.Outbox.Count > 0) pendingParts.Add($"计时待上传 {state.Outbox.Count}");
+        int pendingAttempts = state.PendingAlgorithmAttempts?.Length ?? 0;
+        if (pendingAttempts > 0) pendingParts.Add($"作答待同步 {pendingAttempts}");
+        string? pending = pendingParts.Count == 0 ? null : string.Join(" · ", pendingParts);
         CurrentTaskState.Text = displayMessage is null
             ? pending ?? $"已进行{seconds / 60}分钟"
             : pending is null ? displayMessage : $"{displayMessage} · {pending}";
@@ -557,18 +613,34 @@ public partial class CompactTimerWindow : Window
             (statusMessage is null && syncWarning);
         string detail = configurationError ?? (syncSaveFailed ? syncIssue : null) ?? statusMessage
             ?? (syncWarning ? syncIssue : null)
-            ?? (pending is not null ? "计时记录已保存在本机，将自动上传。" : null)
+            ?? (pending is not null ? "本机队列已保存，网络恢复后自动同步。" : null)
             ?? (state.Active is null ? "空闲" : "计时中");
         CurrentTaskState.Foreground = isError ? Brushes.IndianRed
             : pending is not null ? Brushes.DarkGoldenrod : Brushes.ForestGreen;
         CurrentTaskState.ToolTip = detail;
         CompactIndicator.Background = state.Active is null ? Brushes.White : Brushes.LimeGreen;
-        CompactIndicator.ToolTip = detail;
+        CompactIndicator.ToolTip = state.Active is null ? "本地计时：空闲" : "本地计时：计时中";
+        UpdatePlatformConnectionIndicator();
         StartButton.IsEnabled = state.Active is null;
         StopButton.IsEnabled = state.Active is not null;
         CurrentTaskName.IsReadOnly = state.Active is not null;
         GoalPickerToggle.IsEnabled = state.Active is null;
         CompleteTaskBtn.IsEnabled = CanComplete();
+    }
+
+    private void UpdatePlatformConnectionIndicator()
+    {
+        (Brush color, string label) = platformReachability switch
+        {
+            PlatformReachability.Checking => (Brushes.DarkOrange, "正在连接中台"),
+            PlatformReachability.Reachable => (Brushes.SteelBlue, "中台最近可达"),
+            PlatformReachability.Offline => (Brushes.IndianRed, "中台连接失败"),
+            _ => (Brushes.Gray, "中台连接尚未检测")
+        };
+        PlatformConnectionIndicator.Fill = color;
+        int pendingAttempts = state.PendingAlgorithmAttempts?.Length ?? 0;
+        PlatformConnectionIndicator.ToolTip =
+            $"{label}\n待同步计时 {state.Outbox.Count} 条 · 作答 {pendingAttempts} 条";
     }
 
     private static string FormatCounter(long seconds) => $"{seconds / 3600:00}:{seconds / 60 % 60:00}";
@@ -738,8 +810,9 @@ public partial class CompactTimerWindow : Window
             (TaskDisplayTitle(current) == title || current.Title == title) ? current : null;
         var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
         var goalId = task?.GoalId ?? (selectedGoal is { } goal && goal.Title == title ? goal.Id : restored?.GoalId);
+        string? taskId = task is not null && !IsProvisionalAlgorithmTask(task) ? task.Id : restored?.TaskId;
         state = state with { Active = new(Guid.NewGuid().ToString("N"),
-            task?.Id ?? restored?.TaskId, title, now, now, 0, goalId, TimeZoneInfo.Local.Id, IsCheckpoint: true) };
+            taskId, title, now, now, 0, goalId, TimeZoneInfo.Local.Id, IsCheckpoint: true) };
         try { store.Save(state); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -814,16 +887,59 @@ public partial class CompactTimerWindow : Window
         await SyncAsync();
     }
 
+    private async Task FlushPendingAlgorithmAttemptsAsync(CompactPlatformClient client)
+    {
+        foreach (var pending in (state.PendingAlgorithmAttempts ?? [])
+                     .OrderBy(item => item.Request.WorkDate ?? "9999-12-31", StringComparer.Ordinal)
+                     .ToArray())
+        {
+            if (closed) return;
+            CompactTask? source = pending.TaskId is null
+                ? null : state.Tasks.FirstOrDefault(task => task.Id == pending.TaskId);
+            string? goalId = pending.Request.GoalId ?? source?.GoalId;
+            string? workDate = pending.Request.WorkDate ?? source?.PlanDate;
+            if (goalId is null || workDate is null)
+                throw new InvalidDataException("待同步作答缺少目标或原业务日期。");
+
+            var request = pending.Request with
+            {
+                GoalId = goalId,
+                WorkDate = workDate,
+                DeviceId = pending.Request.DeviceId ?? state.DeviceId,
+                SubmittedAt = pending.Request.SubmittedAt ?? DateTimeOffset.UtcNow,
+                TaskId = pending.Request.TaskId ?? pending.TaskId
+            };
+            CompactTask saved = await client.RecordAlgorithmAttemptAsync(request);
+            if (closed) return;
+
+            var next = state with
+            {
+                Tasks = [.. state.Tasks.Where(task => task.Id != saved.Id), saved],
+                PendingAlgorithmAttempts = (state.PendingAlgorithmAttempts ?? [])
+                    .Where(item => item.Request.AttemptId != request.AttemptId).ToArray()
+            };
+            store.Save(next);
+            state = next;
+            platformReachability = PlatformReachability.Reachable;
+        }
+    }
+
     private async Task SyncAsync()
     {
         if (syncing || closed || configurationError is not null || platformUrl is null) return;
         syncing = true;
+        platformReachability = PlatformReachability.Checking;
         UpdateDisplay();
         string stage = "读取规划";
         var duration = Stopwatch.StartNew();
         try
         {
             using var client = createPlatformClient(platformUrl);
+            if ((state.PendingAlgorithmAttempts?.Length ?? 0) > 0)
+            {
+                stage = "上传待登记作答";
+                await FlushPendingAlgorithmAttemptsAsync(client);
+            }
             string businessDate = CompactBusinessDay.Current();
             CompactPlanning planning;
             if (algorithmCarryoverCheckedDate != businessDate)
@@ -836,6 +952,7 @@ public partial class CompactTimerWindow : Window
             {
                 planning = await client.ReadPlanningAsync();
             }
+            platformReachability = PlatformReachability.Reachable;
             if (closed) return;
             stage = "保存规划缓存";
             var refreshed = state with { Tasks = planning.Tasks, Goals = planning.Goals ?? [] };
@@ -857,6 +974,7 @@ public partial class CompactTimerWindow : Window
                     continue;
                 }
                 if (closed) return;
+                platformReachability = PlatformReachability.Reachable;
                 var savedTask = result.Task;
                 var recordedEntry = result.Entry ?? (!entry.IsCheckpoint && savedTask is not null
                     ? ToRecorded(entry, savedTask.Id) : null);
@@ -883,6 +1001,7 @@ public partial class CompactTimerWindow : Window
             {
                 stage = "读取计时历史";
                 var entries = await client.ReadTimeEntriesAsync();
+                platformReachability = PlatformReachability.Reachable;
                 if (closed) return;
                 stage = "保存计时历史缓存";
                 var withEntries = state with { RecordedEntries = entries };
@@ -912,6 +1031,10 @@ public partial class CompactTimerWindow : Window
             InvalidOperationException or KeyNotFoundException)
         {
             if (closed) return;
+            if (ex is HttpRequestException { StatusCode: not null })
+                platformReachability = PlatformReachability.Reachable;
+            else if (ex is HttpRequestException or TaskCanceledException)
+                platformReachability = PlatformReachability.Offline;
             bool saveFailed = stage is "保存规划缓存" or "保存上传结果" or "保存计时历史缓存";
             string detail = saveFailed ? $"{stage}失败。" : $"{stage}失败，将自动重试。";
             RecordSyncFailure(stage, detail, ex, duration.ElapsedMilliseconds, saveFailed);
@@ -1137,7 +1260,7 @@ public partial class CompactTimerWindow : Window
         state = state with { Tasks = [.. ordinaryTasks, algorithmTask] };
         SelectTask(algorithmTask);
         UpdateDisplay();
-        if (CurrentTaskName.Text != "算法题" || AlgorithmProblemCycleButton.Content as string != "#242 剩余2" ||
+        if (CurrentTaskName.Text != "算法题" || AlgorithmProblemCycleButton.Content as string != "#242 待做3" ||
             AlgorithmProblemCycleButton.Visibility != Visibility.Visible ||
             GoalWorkdayBadge.Visibility != Visibility.Collapsed ||
             AlgorithmProblemCycleButton.ToolTip as string !=
@@ -1145,11 +1268,11 @@ public partial class CompactTimerWindow : Window
             AlgorithmResultButtons.Visibility != Visibility.Visible || CompleteTaskBtn.Visibility != Visibility.Collapsed)
             throw new InvalidDataException("算法任务应显示可循环题号和三种作答结果按钮。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        if (AlgorithmProblemCycleButton.Content as string != "#49 剩余1")
+        if (AlgorithmProblemCycleButton.Content as string != "#49 待做2")
             throw new InvalidDataException("点击题号后应切换到当日下一题。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        if (AlgorithmProblemCycleButton.Content as string != "#242 剩余2")
+        if (AlgorithmProblemCycleButton.Content as string != "#242 待做3")
             throw new InvalidDataException("循环到最后一道题后应回到第一题。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         SaveVerificationPng(Path.ChangeExtension(output, ".algorithm.png"));
@@ -1166,10 +1289,10 @@ public partial class CompactTimerWindow : Window
         state = state with { Tasks = [.. ordinaryTasks, carryoverTask] };
         SelectTask(carryoverTask);
         UpdateDisplay();
-        if (AlgorithmProblemCycleButton.Content as string != "#49 剩余2")
+        if (AlgorithmProblemCycleButton.Content as string != "#49 待做3")
             throw new InvalidDataException("补齐题应在当天新题之前显示。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        if (AlgorithmProblemCycleButton.Content as string != "#242 剩余1")
+        if (AlgorithmProblemCycleButton.Content as string != "#242 待做2")
             throw new InvalidDataException("补齐题之后应继续显示当天原排题目。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -1182,11 +1305,11 @@ public partial class CompactTimerWindow : Window
         state = state with { Tasks = [.. ordinaryTasks, singleProblemTask] };
         SelectTask(singleProblemTask);
         UpdateDisplay();
-        if (AlgorithmProblemCycleButton.Content as string != "#242 剩余0" ||
-            !AlgorithmProblemCycleButton.IsEnabled)
-            throw new InvalidDataException("只有一道预排题时题号选择器仍应可用。");
+        if (AlgorithmProblemCycleButton.Content as string != "#242 待做1" ||
+            AlgorithmProblemCycleButton.IsEnabled)
+            throw new InvalidDataException("只有一道预排题时应显示待做 1 且无需切换。");
         AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        if (AlgorithmProblemCycleButton.Content as string != "#242 剩余0")
+        if (AlgorithmProblemCycleButton.Content as string != "#242 待做1")
             throw new InvalidDataException("只有一道预排题时点击不应切换题号。");
         SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-single.png"));
         state = state with { Tasks = ordinaryTasks };
@@ -1227,81 +1350,72 @@ public partial class CompactTimerWindow : Window
         string directory = Path.Combine(store.DirectoryPath, "algorithm-attempt");
         var fixture = new CompactTimerStore(directory);
         var problem = new CompactPlannedProblem(242, "有效的字母异位词", "哈希表");
+        var nextProblem = new CompactPlannedProblem(49, "字母异位词分组", "哈希表");
         var goal = new CompactGoal("algorithm-fixture", "算法题", "active", ProgressMode: "Algorithm");
         var task = new CompactTask("algorithm-task", goal.Title, "pending", PlanDate: displayedDay,
-            GoalId: goal.Id, PlannedProblems: [problem]);
+            GoalId: goal.Id, PlannedProblems: [problem, nextProblem]);
         fixture.Save(new(fixture.LoadPlatformUrl(), "fixture-device", [task], [], null, [goal]));
 
         var requests = new List<CompactAlgorithmAttemptRequest>();
         CompactTask saved = task;
-        var window = new CompactTimerWindow(directory, url => new CompactPlatformClient(url,
-            new VerificationHttpHandler(async (request, cancellationToken) =>
+        CompactPlatformClient CreateClient(string url) => new(url, new VerificationHttpHandler(async (request, cancellationToken) =>
+        {
+            string route = request.RequestUri!.AbsolutePath.Split("/api/")[^1];
+            if (route == "session")
+                return JsonResponse(HttpStatusCode.OK, """{"csrfToken":"fixture"}""");
+            if (route == "planning/algorithm-attempts")
             {
-                string route = request.RequestUri!.AbsolutePath.Split("/api/")[^1];
-                if (route == "session")
-                    return JsonResponse(HttpStatusCode.OK, """{"csrfToken":"fixture"}""");
-                if (route != "planning/tasks/algorithm-task/algorithm-attempts")
-                    throw new InvalidOperationException($"未预期的算法结果请求 {route}");
-
                 var attempt = await request.Content!.ReadFromJsonAsync<CompactAlgorithmAttemptRequest>(cancellationToken)
                     ?? throw new InvalidDataException("缺少算法作答请求。");
                 requests.Add(attempt);
-                if (requests.Count == 1) throw new TaskCanceledException("模拟首次作答请求超时。");
                 saved = saved with
                 {
                     Version = saved.Version + 1,
-                    AlgorithmAttempts = [.. saved.AlgorithmAttempts ?? [], new(attempt.AttemptId, problem.Number, attempt.Outcome)]
+                    AlgorithmAttempts = [.. saved.AlgorithmAttempts ?? [],
+                        new(attempt.AttemptId, attempt.Number, attempt.Outcome)]
                 };
                 return JsonResponse(HttpStatusCode.OK,
                     JsonSerializer.Serialize(saved, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
-            })));
+            }
+            if (route == "planning/algorithm-carryover" || route == "planning")
+                return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(
+                    new CompactPlanning([saved], [goal]), new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            if (route == "planning/time-entries")
+                return JsonResponse(HttpStatusCode.OK, "[]");
+            throw new InvalidOperationException($"未预期的算法结果请求 {route}");
+        }));
+        var window = new CompactTimerWindow(directory, CreateClient);
         window.SelectTask(task);
         window.UpdateDisplay();
         window.Start_Click(window, new RoutedEventArgs());
-        await window.RecordAlgorithmAttemptAsync(task, problem.Number, "correct");
+        await window.ProcessAlgorithmResultAsync(window.AlgorithmCorrectButton);
         var queued = fixture.Load();
         if (queued.PendingAlgorithmAttempts is not [{ } firstPending] ||
             firstPending.Request.Outcome != "correct" || queued.Tasks.Single().AlgorithmAttempts is not null ||
-            window.CurrentTaskState.Foreground != Brushes.IndianRed ||
+            window.selectedAlgorithmProblemNumber != nextProblem.Number ||
+            window.AlgorithmProblemCycleButton.Content as string != "#49 待做1" ||
             window.CompactIndicator.Background != Brushes.LimeGreen ||
             window.state.Active is null)
-            throw new InvalidDataException("登记失败时应显示红色错误、保留当前题并保持活动计时绿灯。");
-        window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-failed-running.png"));
-        window.StopSession(TimeSpan.FromSeconds(30));
+            throw new InvalidDataException("离线结果应先写入本地并切到下一题，同时保持活动计时绿灯。");
+        window.platformReachability = PlatformReachability.Offline;
+        window.UpdateDisplay();
+        if (window.PlatformConnectionIndicator.Fill != Brushes.IndianRed ||
+            window.PlatformConnectionIndicator.Fill == window.CompactIndicator.Background)
+            throw new InvalidDataException("中台连接红灯应与本地计时绿灯分别显示。");
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-queued-running.png"));
 
-        var resumed = new CompactTimerWindow(directory, url => new CompactPlatformClient(url,
-            new VerificationHttpHandler(async (request, cancellationToken) =>
-            {
-                string route = request.RequestUri!.AbsolutePath.Split("/api/")[^1];
-                if (route != "session" && route != "planning/tasks/algorithm-task/algorithm-attempts")
-                    throw new InvalidOperationException($"未预期的重试请求 {route}");
-                if (route == "session")
-                    return JsonResponse(HttpStatusCode.OK, """{"csrfToken":"fixture"}""");
-
-                var attempt = await request.Content!.ReadFromJsonAsync<CompactAlgorithmAttemptRequest>(cancellationToken)
-                    ?? throw new InvalidDataException("缺少重试作答请求。");
-                requests.Add(attempt);
-                saved = saved with
-                {
-                    Version = saved.Version + 1,
-                    AlgorithmAttempts = [.. saved.AlgorithmAttempts ?? [], new(attempt.AttemptId, problem.Number, attempt.Outcome)]
-                };
-                return JsonResponse(HttpStatusCode.OK,
-                    JsonSerializer.Serialize(saved, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
-            })));
-        resumed.SelectTask(task);
-        resumed.UpdateDisplay();
-        await resumed.RecordAlgorithmAttemptAsync(task, problem.Number, "correct");
-        var completed = fixture.Load();
-        if (requests.Count != 2 || requests.Any(request => request.AttemptId != firstPending.Request.AttemptId) ||
-            completed.PendingAlgorithmAttempts?.Length != 0 || completed.Tasks.Single().AlgorithmAttempts is not
-                [{ Outcome: "correct" }] || resumed.statusMessage != "#242 已记录正确" ||
-            resumed.CurrentTaskState.Foreground != Brushes.ForestGreen ||
-            resumed.CompactIndicator.Background != Brushes.White)
-            throw new InvalidDataException("重试成功后应清除待提交记录，并以绿色提示结果且显示空闲白灯。");
-
-        resumed.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-recorded.png"));
         window.Close();
+        var resumed = new CompactTimerWindow(directory, CreateClient);
+        await resumed.SyncAsync();
+        var completed = fixture.Load();
+        if (requests.Count != 1 || requests[0].AttemptId != firstPending.Request.AttemptId ||
+            requests[0].WorkDate != displayedDay || requests[0].GoalId != goal.Id ||
+            completed.PendingAlgorithmAttempts?.Length != 0 || completed.Tasks.Single().AlgorithmAttempts is not
+                [{ Outcome: "correct" }] || resumed.PlatformConnectionIndicator.Fill != Brushes.SteelBlue ||
+            resumed.CompactIndicator.Background != Brushes.White)
+            throw new InvalidDataException("重启联网后应以同一提交标识自动补传并清除本地待同步记录。");
+
+        resumed.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-synced.png"));
         resumed.Close();
     }
 
@@ -1469,18 +1583,19 @@ public partial class CompactTimerWindow : Window
         window.Start_Click(window, new RoutedEventArgs());
         await window.ProcessAlgorithmResultAsync(window.AlgorithmCorrectButton);
         if (window.selectedAlgorithmProblemNumber != secondProblem.Number || window.state.Active is null ||
-            window.AlgorithmProblemCycleButton.Content as string != "#49 剩余1" ||
+            window.AlgorithmProblemCycleButton.Content as string != "#49 待做2" ||
             window.AlgorithmProblemCycleButton.ToolTip is not string remainingTooltip ||
             remainingTooltip.Contains("#242", StringComparison.Ordinal) ||
-            window.state.Tasks.Single(task => task.Id == algorithmTask.Id).AlgorithmAttempts is not [{ Outcome: "correct" }] ||
+            window.state.Tasks.Single(task => task.Id == algorithmTask.Id).AlgorithmAttempts is not null ||
+            window.state.PendingAlgorithmAttempts?.Length != 1 ||
             window.CurrentTaskState.Foreground != Brushes.DarkGoldenrod ||
             window.CompactIndicator.Background != Brushes.LimeGreen)
             throw new InvalidDataException("登记正确后应从题单隐藏已结算题、切到未作答题并保持绿色计时状态。");
 
         window.AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         if (window.selectedAlgorithmProblemNumber != thirdProblem.Number ||
-            window.AlgorithmProblemCycleButton.Content as string != "#70 剩余0")
-            throw new InvalidDataException("循环未作答题时应显示最后一题及剩余 0。");
+            window.AlgorithmProblemCycleButton.Content as string != "#70 待做1")
+            throw new InvalidDataException("循环未作答题时应显示包含当前题目的待做数量。");
         window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-last-question.png"));
         window.AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         if (window.selectedAlgorithmProblemNumber != secondProblem.Number ||
@@ -1491,18 +1606,19 @@ public partial class CompactTimerWindow : Window
 
         await window.ProcessAlgorithmResultAsync(window.AlgorithmIncorrectButton);
         if (window.selectedAlgorithmProblemNumber != thirdProblem.Number || window.state.Active is null ||
-            window.AlgorithmProblemCycleButton.Content as string != "#70 剩余0" ||
-            window.state.Tasks.Single(task => task.Id == algorithmTask.Id).AlgorithmAttempts is not
-                [{ Outcome: "correct" }, { Outcome: "incorrect" }])
-            throw new InvalidDataException("登记错误后该题也应结算并从未作答题单中移除。");
+            window.AlgorithmProblemCycleButton.Content as string != "#70 待做1" ||
+            window.state.Tasks.Single(task => task.Id == algorithmTask.Id).AlgorithmAttempts is not null ||
+            window.state.PendingAlgorithmAttempts?.Length != 2)
+            throw new InvalidDataException("登记错误后应立即本地结算并继续显示最后一题。");
 
         await window.ProcessAlgorithmResultAsync(window.AlgorithmNeedsReviewButton);
         if (window.selectedTask?.Id != ordinaryTask.Id || window.state.Active is not null ||
             window.AlgorithmProblemCycleButton.Visibility != Visibility.Collapsed ||
             window.AlgorithmResultButtons.Visibility != Visibility.Collapsed ||
-            window.statusMessage != "当天算法题已完成，计时已暂停" ||
+            window.statusMessage != "作答已保存，计时已暂停" ||
             window.state.Tasks.Single(task => task.Id == algorithmTask.Id) is not
-                { Status: "pending", AlgorithmAttempts.Length: 3 } ||
+                { Status: "pending", AlgorithmAttempts: null } ||
+            window.state.PendingAlgorithmAttempts?.Length != 3 ||
             fixture.Load().Outbox.Single().DurationSeconds != 900)
             throw new InvalidDataException("当天最后一道算法题登记非最优解后应结算、暂停计时并选择下一任务。");
 
@@ -1717,12 +1833,12 @@ public partial class CompactTimerWindow : Window
         window.state = window.state with { Outbox = [first, second] };
         fixture.Save(window.state);
         window.UpdateDisplay();
-        window.VerifySyncDisplay("同步异常 · 待上传 2 条", red: true);
+        window.VerifySyncDisplay("同步异常 · 计时待上传 2", red: true);
         window.SaveVerificationPng(Path.ChangeExtension(output, ".sync-pending.png"));
 
         responses.Enqueue(HttpStatusCode.OK);
         await window.SyncAsync();
-        window.VerifySyncDisplay("同步异常 · 待上传 1 条", red: true);
+        window.VerifySyncDisplay("同步异常 · 计时待上传 1", red: true);
         if (!uploads.SequenceEqual(["first", "second"]) || !fixture.Load().Outbox.SequenceEqual([first]))
             throw new InvalidDataException("部分上传时应保留中台拒绝的原记录，并继续上传后续记录。");
         if (!ReadDiagnostics(fixture.DirectoryPath).Any(item =>
@@ -1750,12 +1866,12 @@ public partial class CompactTimerWindow : Window
         window.state = window.state with { Outbox = [first] };
         fixture.Save(window.state);
         window.UpdateDisplay();
-        window.VerifySyncDisplay("待上传 1 条", red: false);
+        window.VerifySyncDisplay("计时待上传 1", red: false);
         string blockedStorePath = Path.Combine(fixture.DirectoryPath, "compact-timer.json.tmp");
         Directory.CreateDirectory(blockedStorePath);
         responses.Enqueue(HttpStatusCode.OK);
         await window.SyncAsync();
-        window.VerifySyncDisplay("本地保存失败 · 待上传 1 条", red: true);
+        window.VerifySyncDisplay("本地保存失败 · 计时待上传 1", red: true);
         if (window.CompactIndicator.Background != Brushes.White)
             throw new InvalidDataException("空闲时本地保存错误不应把计时状态灯显示为正在计时。");
         if (!fixture.Load().Outbox.SequenceEqual([first]))
@@ -1827,7 +1943,8 @@ public partial class CompactTimerWindow : Window
     private void VerifySyncDisplay(string message, bool red)
     {
         if (CurrentTaskState.Text != message || (CurrentTaskState.Foreground == Brushes.IndianRed) != red)
-            throw new InvalidDataException($"同步界面状态错误，应显示「{message}」。");
+            throw new InvalidDataException(
+                $"同步界面状态应显示「{message}」、实际为「{CurrentTaskState.Text}」。");
     }
 
     private static HttpResponseMessage JsonResponse(HttpStatusCode status, string json) =>

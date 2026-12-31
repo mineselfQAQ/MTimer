@@ -86,12 +86,15 @@
                        HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,5,0,0"/>
             <TextBlock x:Name="CurrentTaskState" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
                        Text="已进行0分钟" Foreground="#2FB344" FontSize="12" FontWeight="SemiBold"
-                       Margin="0,0,6,0" VerticalAlignment="Bottom"/>
+                       Margin="0,0,6,0" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis"/>
             <ToggleButton x:Name="GoalPickerToggle" Grid.Column="2" Width="19" Height="19"
-                          Margin="0,6,18,0" Padding="0" Content="+"
+                          Margin="0,6,32,0" Padding="0" Content="+"
                           HorizontalAlignment="Right" VerticalAlignment="Top"
                           ToolTip="选择长期目标" AutomationProperties.Name="选择长期目标"
                           Checked="GoalPickerToggle_Checked"/>
+            <Ellipse x:Name="PlatformConnectionIndicator" Grid.Column="2" Width="8" Height="8"
+                     Fill="#8B949E" Margin="0,6,18,0" HorizontalAlignment="Right"
+                     VerticalAlignment="Top" ToolTip="中台连接：尚未检测"/>
             <Border x:Name="CompactIndicator" Grid.Column="2" Width="8" Height="8"
                     Background="White" Margin="0,6,6,0" HorizontalAlignment="Right"
                     VerticalAlignment="Top" CornerRadius="1"/>
