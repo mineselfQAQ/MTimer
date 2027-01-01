@@ -68,7 +68,8 @@ internal static class CompactBusinessDay
         if (session.GoalId is null && !session.IsCheckpoint)
         {
             yield return new(session.Id, session.TaskId, session.Title, deviceId,
-                session.StartedAt, session.Checkpoint, session.Seconds);
+                session.StartedAt, session.Checkpoint, session.Seconds,
+                AlgorithmProblemNumber: session.AlgorithmProblemNumber);
             yield break;
         }
 
@@ -88,7 +89,7 @@ internal static class CompactBusinessDay
                 yield return new(session.IsCheckpoint ? $"{session.Id}-{Format(date)}" : $"{session.Id}-{segment}",
                     session.GoalId is null || date == startDay ? session.TaskId : null,
                     session.Title, deviceId, cursor, end, cumulative - allocated, session.GoalId, Format(date),
-                    session.IsCheckpoint);
+                    session.IsCheckpoint, session.AlgorithmProblemNumber);
 
             allocated = cumulative;
             cursor = end;

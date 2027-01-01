@@ -32,13 +32,14 @@ internal record CompactGoal(string Id, string Title, string Status, int? Workday
 internal record CompactPlanning(CompactTask[] Tasks, CompactGoal[]? Goals = null);
 internal record CompactEntry(string Id, string? TaskId, string Title, string DeviceId,
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, long DurationSeconds,
-    string? GoalId = null, string? PlanDate = null, bool IsCheckpoint = false);
+    string? GoalId = null, string? PlanDate = null, bool IsCheckpoint = false,
+    int? AlgorithmProblemNumber = null);
 internal record ActiveSession(string Id, string? TaskId, string Title, DateTimeOffset StartedAt,
     DateTimeOffset Checkpoint, long Seconds, string? GoalId = null, string? TimeZoneId = null,
-    bool IsCheckpoint = false, long LastQueuedSeconds = 0);
+    bool IsCheckpoint = false, long LastQueuedSeconds = 0, int? AlgorithmProblemNumber = null);
 internal record CompactRecordedEntry(string Id, string? TaskId, string Title,
     DateTimeOffset? StartedAt, DateTimeOffset? EndedAt, long DurationSeconds,
-    string? WorkDate = null, string? GoalId = null);
+    string? WorkDate = null, string? GoalId = null, int? AlgorithmProblemNumber = null);
 internal record CompactState(string PlatformUrl, string DeviceId, CompactTask[] Tasks,
     List<CompactEntry> Outbox, ActiveSession? Active, CompactGoal[]? Goals = null,
     CompactRecordedEntry[]? RecordedEntries = null, CompactPendingAlgorithmAttempt[]? PendingAlgorithmAttempts = null);

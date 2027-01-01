@@ -324,7 +324,7 @@ public partial class CompactTimerWindow : Window
         int currentIndex = Array.FindIndex(unansweredProblems,
             problem => problem.Number == selectedAlgorithmProblemNumber);
         AlgorithmProblemCycleButton.Visibility = isAlgorithmTask ? Visibility.Visible : Visibility.Collapsed;
-        AlgorithmProblemCycleButton.IsEnabled = unansweredProblems.Length > 1;
+        AlgorithmProblemCycleButton.IsEnabled = state.Active is null && unansweredProblems.Length > 1;
         AlgorithmProblemCycleButton.Content = problems.Length == 0 ? "未安排题目"
             : !hasProblems ? "已完成"
             : $"#{selectedAlgorithmProblemNumber} 待做{unansweredProblems.Length - currentIndex}";
@@ -346,7 +346,7 @@ public partial class CompactTimerWindow : Window
 
     private void AlgorithmProblemCycleButton_Click(object sender, RoutedEventArgs e)
     {
-        if (CurrentAlgorithmTask() is not { } task) return;
+        if (state.Active is not null || CurrentAlgorithmTask() is not { } task) return;
         var problems = UnansweredAlgorithmProblems(task);
         if (problems.Length <= 1) return;
 
@@ -435,8 +435,22 @@ public partial class CompactTimerWindow : Window
             CurrentAlgorithmTask() is not { } task || selectedAlgorithmProblemNumber is not { } number)
             return Task.CompletedTask;
 
-        if (CacheAlgorithmAttempt(task, number, outcome))
-            AdvanceAlgorithmQueue(task, number);
+        bool resumeForNextProblem = state.Active is not null;
+        if (resumeForNextProblem)
+        {
+            StopSession();
+            if (state.Active is not null) return Task.CompletedTask;
+        }
+
+        if (!CacheAlgorithmAttempt(task, number, outcome))
+        {
+            if (resumeForNextProblem) Start_Click(this, new RoutedEventArgs());
+            return Task.CompletedTask;
+        }
+
+        bool hasNextProblem = AdvanceAlgorithmQueue(task, number);
+        if (resumeForNextProblem && hasNextProblem)
+            Start_Click(this, new RoutedEventArgs());
         return Task.CompletedTask;
     }
 
@@ -527,11 +541,11 @@ public partial class CompactTimerWindow : Window
         return null;
     }
 
-    private void AdvanceAlgorithmQueue(CompactTask task, int number)
+    private bool AdvanceAlgorithmQueue(CompactTask task, int number)
     {
         var updatedTask = state.Tasks.FirstOrDefault(item => item.Id == task.Id)
             ?? (IsProvisionalAlgorithmTask(task) ? task : null);
-        if (updatedTask is null) return;
+        if (updatedTask is null) return false;
 
         var problems = AlgorithmProblems(updatedTask);
         int currentIndex = Array.FindIndex(problems, problem => problem.Number == number);
@@ -546,11 +560,11 @@ public partial class CompactTimerWindow : Window
             selectedAlgorithmProblemNumber = nextProblem.Number;
             SetStatusMessage($"已存 #{number} → #{nextProblem.Number}");
             UpdateDisplay();
-            return;
+            return true;
         }
 
         StopSession();
-        if (state.Active is not null) return;
+        if (state.Active is not null) return false;
 
         var nextTask = FindNextTaskAfterAlgorithm(updatedTask.Id);
         if (nextTask is { } target)
@@ -569,6 +583,7 @@ public partial class CompactTimerWindow : Window
         }
 
         UpdateDisplay();
+        return false;
     }
 
     private void MoveCurrentTask(int direction)
@@ -811,8 +826,11 @@ public partial class CompactTimerWindow : Window
         var restored = recoveredSelection?.Title == title ? recoveredSelection : null;
         var goalId = task?.GoalId ?? (selectedGoal is { } goal && goal.Title == title ? goal.Id : restored?.GoalId);
         string? taskId = task is not null && !IsProvisionalAlgorithmTask(task) ? task.Id : restored?.TaskId;
+        int? algorithmProblemNumber = CurrentAlgorithmTask() is { } algorithmTask && algorithmTask.Id == task?.Id
+            ? selectedAlgorithmProblemNumber : null;
         state = state with { Active = new(Guid.NewGuid().ToString("N"),
-            taskId, title, now, now, 0, goalId, TimeZoneInfo.Local.Id, IsCheckpoint: true) };
+            taskId, title, now, now, 0, goalId, TimeZoneInfo.Local.Id, IsCheckpoint: true,
+            AlgorithmProblemNumber: algorithmProblemNumber) };
         try { store.Save(state); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -829,7 +847,8 @@ public partial class CompactTimerWindow : Window
 
     private CompactState QueueSession(ActiveSession session)
     {
-        if (session.IsCheckpoint && session.Seconds < 60 && session.LastQueuedSeconds == 0)
+        if (session.IsCheckpoint && session.Seconds < 60 && session.LastQueuedSeconds == 0 &&
+            session.AlgorithmProblemNumber is null)
             return state with { Active = null };
 
         return AddToQueue(state, session) with { Active = null };
@@ -1393,10 +1412,12 @@ public partial class CompactTimerWindow : Window
         if (queued.PendingAlgorithmAttempts is not [{ } firstPending] ||
             firstPending.Request.Outcome != "correct" || queued.Tasks.Single().AlgorithmAttempts is not null ||
             window.selectedAlgorithmProblemNumber != nextProblem.Number ||
+            window.state.Active?.AlgorithmProblemNumber != nextProblem.Number ||
+            window.AlgorithmProblemCycleButton.IsEnabled ||
             window.AlgorithmProblemCycleButton.Content as string != "#49 待做1" ||
             window.CompactIndicator.Background != Brushes.LimeGreen ||
             window.state.Active is null)
-            throw new InvalidDataException("离线结果应先写入本地并切到下一题，同时保持活动计时绿灯。");
+            throw new InvalidDataException("离线结果应写入本地、把活动计时归给下一题并锁定切题按钮。");
         window.platformReachability = PlatformReachability.Offline;
         window.UpdateDisplay();
         if (window.PlatformConnectionIndicator.Fill != Brushes.IndianRed ||
@@ -1577,12 +1598,15 @@ public partial class CompactTimerWindow : Window
         window.StopSession(TimeSpan.FromMinutes(15));
         if (fixture.Load().Tasks.Single(task => task.Id == algorithmTask.Id) is not
                 { Status: "pending", AlgorithmAttempts: null } ||
-            fixture.Load().Outbox.Single().DurationSeconds != 900)
+            fixture.Load().Outbox.Single() is not
+                { DurationSeconds: 900, AlgorithmProblemNumber: 242 })
             throw new InvalidDataException("15 分钟只应记录任务时间，不应自动完成算法题。");
 
         window.Start_Click(window, new RoutedEventArgs());
         await window.ProcessAlgorithmResultAsync(window.AlgorithmCorrectButton);
         if (window.selectedAlgorithmProblemNumber != secondProblem.Number || window.state.Active is null ||
+            window.state.Active.AlgorithmProblemNumber != secondProblem.Number ||
+            window.AlgorithmProblemCycleButton.IsEnabled ||
             window.AlgorithmProblemCycleButton.Content as string != "#49 待做2" ||
             window.AlgorithmProblemCycleButton.ToolTip is not string remainingTooltip ||
             remainingTooltip.Contains("#242", StringComparison.Ordinal) ||
@@ -1590,12 +1614,23 @@ public partial class CompactTimerWindow : Window
             window.state.PendingAlgorithmAttempts?.Length != 1 ||
             window.CurrentTaskState.Foreground != Brushes.DarkGoldenrod ||
             window.CompactIndicator.Background != Brushes.LimeGreen)
-            throw new InvalidDataException("登记正确后应从题单隐藏已结算题、切到未作答题并保持绿色计时状态。");
+            throw new InvalidDataException("登记正确后应从题单隐藏已结算题、把计时续到下一题并锁定切题按钮。");
 
+        window.AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (window.selectedAlgorithmProblemNumber != secondProblem.Number ||
+            window.AlgorithmProblemCycleButton.IsEnabled)
+            throw new InvalidDataException("计时期间不得切换当前算法题。");
+        window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-question-timing-running.png"));
+
+        window.StopSession(TimeSpan.FromSeconds(120));
+        if (window.state.Active is not null || !window.AlgorithmProblemCycleButton.IsEnabled ||
+            fixture.Load().Outbox.Single(entry => entry.AlgorithmProblemNumber == secondProblem.Number)
+                .DurationSeconds != 120)
+            throw new InvalidDataException("暂停应保存当前题目的两分钟并重新启用题号切换。");
         window.AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         if (window.selectedAlgorithmProblemNumber != thirdProblem.Number ||
             window.AlgorithmProblemCycleButton.Content as string != "#70 待做1")
-            throw new InvalidDataException("循环未作答题时应显示包含当前题目的待做数量。");
+            throw new InvalidDataException("暂停后循环题目应显示包含当前题目的待做数量。");
         window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-last-question.png"));
         window.AlgorithmProblemCycleButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         if (window.selectedAlgorithmProblemNumber != secondProblem.Number ||
@@ -1604,8 +1639,10 @@ public partial class CompactTimerWindow : Window
             throw new InvalidDataException("题目循环不应返回已正确结算的题目。");
         window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-auto-advance.png"));
 
+        window.Start_Click(window, new RoutedEventArgs());
         await window.ProcessAlgorithmResultAsync(window.AlgorithmIncorrectButton);
         if (window.selectedAlgorithmProblemNumber != thirdProblem.Number || window.state.Active is null ||
+            window.state.Active.AlgorithmProblemNumber != thirdProblem.Number ||
             window.AlgorithmProblemCycleButton.Content as string != "#70 待做1" ||
             window.state.Tasks.Single(task => task.Id == algorithmTask.Id).AlgorithmAttempts is not null ||
             window.state.PendingAlgorithmAttempts?.Length != 2)
@@ -1619,7 +1656,10 @@ public partial class CompactTimerWindow : Window
             window.state.Tasks.Single(task => task.Id == algorithmTask.Id) is not
                 { Status: "pending", AlgorithmAttempts: null } ||
             window.state.PendingAlgorithmAttempts?.Length != 3 ||
-            fixture.Load().Outbox.Single().DurationSeconds != 900)
+            fixture.Load().Outbox.Single(entry => entry.AlgorithmProblemNumber == firstProblem.Number)
+                .DurationSeconds != 900 ||
+            fixture.Load().Outbox.Single(entry => entry.AlgorithmProblemNumber == secondProblem.Number)
+                .DurationSeconds != 120)
             throw new InvalidDataException("当天最后一道算法题登记非最优解后应结算、暂停计时并选择下一任务。");
 
         window.SaveVerificationPng(Path.ChangeExtension(output, ".algorithm-queue-complete.png"));
